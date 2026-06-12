@@ -138,11 +138,13 @@ impl Pager {
         // fork, leaving us with a handle in the master branch
         // and execing the pty wrapped pager in the child.
         info!("forking pager pty proc");
+        // Compute the close bound before forking; see the comments on
+        // close_stray_fds for why.
+        let close_fds_bound =
+            super::server::highest_open_fd().map(|max_fd| max_fd.saturating_add(8));
         let fork = shpool_pty::fork::Fork::from_ptmx().context("forking pty")?;
         if fork.is_child().is_ok() {
-            for fd in consts::STDERR_FD + 1..(nix::unistd::SysconfVar::OPEN_MAX as i32) {
-                let _ = nix::unistd::close(fd);
-            }
+            super::server::close_stray_fds(close_fds_bound);
             let err = cmd.exec();
             eprintln!("pager exec err: {err:?}");
             std::process::exit(1);

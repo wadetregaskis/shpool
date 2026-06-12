@@ -1391,7 +1391,7 @@ fn does_not_support_sentinels(shell: &str) -> bool {
 /// scanning /dev/fd (which is /proc/self/fd on linux). Must be called
 /// before forking: it allocates, and the fd table it reports on is only
 /// meaningful in the parent.
-fn highest_open_fd() -> Option<i32> {
+pub(crate) fn highest_open_fd() -> Option<i32> {
     let entries = fs::read_dir("/dev/fd").ok()?;
     entries.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok()).max()
 }
@@ -1400,7 +1400,7 @@ fn highest_open_fd() -> Option<i32> {
 /// does not inherit stray daemon fds such as other sessions' pty masters.
 /// Runs between fork and exec in a multithreaded process, so it must only
 /// call async-signal-safe functions.
-fn close_stray_fds(bound: Option<i32>) {
+pub(crate) fn close_stray_fds(bound: Option<i32>) {
     #[cfg(target_os = "linux")]
     {
         // close_range(2) covers the whole fd table in one syscall. The

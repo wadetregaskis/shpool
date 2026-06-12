@@ -821,6 +821,47 @@ fn busy() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Regression test: pager processes (motd display) must not inherit
+// stray daemon fds such as other sessions' pty masters; same bug class
+// as spawned_shell_does_not_inherit_daemon_fds but in the pager fork.
+#[test]
+#[timeout(30000)]
+fn pager_does_not_inherit_daemon_fds() -> anyhow::Result<()> {
+    let tmp_dir = tmpdir::Dir::new("/tmp/shpool-test")?;
+    let motd_file = tmp_dir.path().join("motd.txt");
+    fs::write(&motd_file, "some motd\n")?;
+
+    let config_tmpl = fs::read_to_string(support::testdata_file("motd_pager.toml.tmpl"))?;
+    let config_contents =
+        config_tmpl.replace("TMP_MOTD_MSG_FILE", motd_file.to_str().unwrap()).replace(
+            "bin = \"less\"",
+            &format!("bin = \"{}\"", support::testdata_file("fd_probe_pager.sh").to_str().unwrap()),
+        );
+    let config_file = tmp_dir.path().join("motd_pager.toml");
+    fs::write(&config_file, config_contents)?;
+
+    let mut daemon_proc = support::daemon::Proc::new(&config_file, DaemonArgs::default())
+        .context("starting daemon proc")?;
+
+    // first session, which stays alive so its pty master is open in the
+    // daemon when the second session's pager is spawned
+    let mut attach_proc1 =
+        daemon_proc.attach("sh1", Default::default()).context("starting first attach proc")?;
+    let mut lm1 = attach_proc1.line_matcher()?;
+    attach_proc1.run_cmd("echo ready1")?;
+    lm1.scan_until_re("ready1$")?;
+
+    // The fake pager prints the highest fd open in the pager process;
+    // ls itself accounts for fds up to 4, anything above leaked in
+    // from the daemon (e.g. the first session's pty master).
+    let mut attach_proc2 =
+        daemon_proc.attach("sh2", Default::default()).context("starting second attach proc")?;
+    let mut lm2 = attach_proc2.line_matcher()?;
+    lm2.scan_until_re("PAGERMAXFD=[0-4]$")?;
+
+    Ok(())
+}
+
 #[test]
 #[timeout(30000)]
 fn busy_background() -> anyhow::Result<()> {
