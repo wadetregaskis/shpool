@@ -145,6 +145,7 @@ pub fn maybe_setup(
 fn wait_for_startup(pty_master: &mut shpool_pty::fork::Master) -> anyhow::Result<()> {
     test_hooks::emit("wait-for-startup-enter");
     let mut startup_sentinel_scanner = SentinelScanner::new(STARTUP_SENTINEL);
+    let mut query_answerer = TerminalQueryAnswerer::new();
     let exe_path =
         exe::current().context("getting current exe path")?.to_string_lossy().into_owned();
     let startup_sentinel_cmd = format!("\n {}=startup {} daemon\n", SENTINEL_FLAG_VAR, exe_path);
@@ -187,12 +188,86 @@ fn wait_for_startup(pty_master: &mut shpool_pty::fork::Master) -> anyhow::Result
         let buf = &buf[..len];
         debug!("buf='{}'", String::from_utf8_lossy(buf));
         for byte in buf.iter() {
+            // Output is withheld from the client while we scan for the
+            // sentinel, so any terminal query the shell makes during
+            // startup (e.g. fish's Primary Device Attributes probe) can
+            // never be answered by the user's real terminal. Some shells
+            // block waiting for the answer before they read commands,
+            // which would deadlock with us until they time out, so
+            // answer on the terminal's behalf.
+            if let Some(reply) = query_answerer.transition(*byte) {
+                info!("answering terminal query during startup scan");
+                pty_master.write_all(reply).context("answering terminal query")?;
+            }
             if startup_sentinel_scanner.transition(*byte) {
                 // This might drop trailing data from the chunk we just read, but
                 // it should be fine since we are about to inject the prompt setup
                 // stuff anyway, and shell.rs will scan for the prompt setup sentinel
                 // in order to handle the smooth handoff.
                 return Ok(());
+            }
+        }
+    }
+}
+
+/// Scans raw shell output for terminal queries that demand an answer
+/// (the kind a shell may block on at startup) and produces a canned
+/// response for each completed query.
+struct TerminalQueryAnswerer {
+    /// Bytes of the escape sequence collected so far. Empty means we are
+    /// not inside an escape sequence; otherwise it holds `ESC` `[` and
+    /// any parameter bytes seen so far.
+    pending: Vec<u8>,
+}
+
+impl TerminalQueryAnswerer {
+    const MAX_PENDING: usize = 16;
+
+    fn new() -> Self {
+        TerminalQueryAnswerer { pending: vec![] }
+    }
+
+    /// Pump the given output byte through the scanner. Returns the canned
+    /// response to write back to the pty whenever a query completes.
+    fn transition(&mut self, byte: u8) -> Option<&'static [u8]> {
+        match (self.pending.len(), byte) {
+            (0, 0x1b) => {
+                self.pending.push(byte);
+                None
+            }
+            (0, _) => None,
+            (1, b'[') => {
+                self.pending.push(byte);
+                None
+            }
+            (1, _) => {
+                self.pending.clear();
+                None
+            }
+            // accumulate parameter and intermediate bytes
+            (_, b'0'..=b'9') | (_, b';') | (_, b'?') | (_, b'>') | (_, b'=') => {
+                if self.pending.len() >= Self::MAX_PENDING {
+                    self.pending.clear();
+                } else {
+                    self.pending.push(byte);
+                }
+                None
+            }
+            (_, final_byte) => {
+                let params = &self.pending[2..];
+                let reply: Option<&'static [u8]> = match (params, final_byte) {
+                    // Primary Device Attributes (DA1): claim to be a VT102
+                    ([], b'c') | ([b'0'], b'c') => Some(b"\x1b[?6c"),
+                    // Secondary Device Attributes (DA2)
+                    ([b'>'], b'c') | ([b'>', b'0'], b'c') => Some(b"\x1b[>0;0;0c"),
+                    // Device Status Report: terminal OK
+                    ([b'5'], b'n') => Some(b"\x1b[0n"),
+                    // Device Status Report: cursor position
+                    ([b'6'], b'n') => Some(b"\x1b[1;1R"),
+                    _ => None,
+                };
+                self.pending.clear();
+                reply
             }
         }
     }
@@ -250,5 +325,47 @@ impl SentinelScanner {
             }
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn replies_for(answerer: &mut TerminalQueryAnswerer, bytes: &[u8]) -> Vec<&'static [u8]> {
+        bytes.iter().filter_map(|b| answerer.transition(*b)).collect()
+    }
+
+    #[test]
+    fn test_query_answerer() {
+        let mut answerer = TerminalQueryAnswerer::new();
+
+        // fish's startup Primary Device Attributes probe must be answered,
+        // otherwise fish blocks for seconds before reading commands
+        assert_eq!(replies_for(&mut answerer, b"\x1b[c"), vec![b"\x1b[?6c" as &[u8]]);
+        assert_eq!(replies_for(&mut answerer, b"\x1b[0c"), vec![b"\x1b[?6c" as &[u8]]);
+
+        // queries embedded in other output are still spotted
+        assert_eq!(
+            replies_for(&mut answerer, b"some banner\x1b[6nmore output"),
+            vec![b"\x1b[1;1R" as &[u8]]
+        );
+
+        // secondary DA and status report
+        assert_eq!(replies_for(&mut answerer, b"\x1b[>c"), vec![b"\x1b[>0;0;0c" as &[u8]]);
+        assert_eq!(replies_for(&mut answerer, b"\x1b[5n"), vec![b"\x1b[0n" as &[u8]]);
+
+        // ordinary escape sequences in shell output get no answer
+        assert_eq!(replies_for(&mut answerer, b"\x1b[31mred\x1b[0m"), Vec::<&[u8]>::new());
+        assert_eq!(replies_for(&mut answerer, b"\x1b[2J\x1b[H"), Vec::<&[u8]>::new());
+        // non-CSI escapes get no answer and do not poison the scanner
+        assert_eq!(replies_for(&mut answerer, b"\x1bMplain text"), Vec::<&[u8]>::new());
+        assert_eq!(replies_for(&mut answerer, b"\x1b[c"), vec![b"\x1b[?6c" as &[u8]]);
+
+        // an overlong parameter list is abandoned rather than buffered forever
+        let mut long_query = b"\x1b[".to_vec();
+        long_query.extend(std::iter::repeat_n(b'1', 64));
+        long_query.push(b'c');
+        assert_eq!(replies_for(&mut answerer, &long_query), Vec::<&[u8]>::new());
     }
 }
