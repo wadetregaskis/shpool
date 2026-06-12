@@ -22,7 +22,7 @@ use std::{
     time::Duration,
 };
 
-use crate::{config, consts, Args};
+use crate::{common, config, consts, Args};
 
 use anyhow::{anyhow, Context};
 use nix::{
@@ -107,16 +107,22 @@ where
         }
     } else {
         info!("waiting for daemon to come up with timeout");
-        // `sum(10*(2**x) for x in range(9))` = 5110 ms = ~5 s
-        let mut sleep_ms = 10;
-        for _ in 0..9 {
-            if UnixStream::connect(control_sock).is_ok() {
-                info!("connected to freshly launched background daemon");
-                return Ok(());
-            }
-
-            thread::sleep(Duration::from_millis(sleep_ms));
-            sleep_ms *= 2;
+        // ~5s total budget. sleep_unless re-checks after the final sleep,
+        // so none of the budget is wasted (a plain check-then-sleep loop
+        // used to throw away its whole final backoff interval, spuriously
+        // failing when the daemon came up between ~2.5s and ~5s).
+        let connected = common::sleep_unless(
+            Duration::from_millis(5110),
+            || UnixStream::connect(control_sock).is_ok(),
+            common::PollStrategy::Backoff {
+                initial_interval: Duration::from_millis(10),
+                factor: 2.0,
+                max_interval: Duration::from_millis(2560),
+            },
+        );
+        if connected {
+            info!("connected to freshly launched background daemon");
+            return Ok(());
         }
     }
 

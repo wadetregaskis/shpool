@@ -118,6 +118,25 @@ mod tests {
     }
 
     #[test]
+    fn sleep_unless_catches_stop_during_final_interval() {
+        // The predicate only flips near the end of the budget; the final
+        // check after the last sleep must still catch it rather than
+        // wasting the whole final interval.
+        let start = std::time::Instant::now();
+        let stopped = sleep_unless(
+            Duration::from_millis(40),
+            || start.elapsed() >= Duration::from_millis(35),
+            PollStrategy::Backoff {
+                initial_interval: Duration::from_millis(10),
+                factor: 2.0,
+                max_interval: Duration::from_millis(20),
+            },
+        );
+
+        assert!(stopped);
+    }
+
+    #[test]
     fn sleep_unless_rechecks_stop_with_backoff() {
         let checks = Cell::new(0usize);
         let stopped = sleep_unless(
