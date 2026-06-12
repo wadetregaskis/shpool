@@ -528,6 +528,33 @@ fn two_at_once() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Regression test: parsing a colon-format ttl must not spew debug
+// output onto the user's stderr.
+#[test]
+#[timeout(30000)]
+fn ttl_colon_format_no_debug_spew() -> anyhow::Result<()> {
+    let daemon_proc = support::daemon::Proc::new("norc.toml", DaemonArgs::default())
+        .context("starting daemon proc")?;
+
+    let out = Command::new(support::shpool_bin()?)
+        .arg("--socket")
+        .arg(&daemon_proc.socket_path)
+        .arg("--no-daemonize")
+        .arg("attach")
+        .arg("--ttl")
+        .arg("0:05")
+        .arg("-c")
+        .arg("true")
+        .arg("sh1")
+        .output()
+        .context("running attach with a colon-format ttl")?;
+
+    let stderr = String::from_utf8_lossy(&out.stderr[..]);
+    assert!(!stderr.contains("duration.rs"), "debug spew on stderr: {stderr}");
+
+    Ok(())
+}
+
 // test the attach process getting killed, then re-attaching to the
 // same shell session.
 #[test]

@@ -37,22 +37,18 @@ fn parse_colon_duration(src: &str) -> anyhow::Result<time::Duration> {
         bail!("'{}' must have at least one part", src);
     }
     let mut secs = parts[0].parse::<u64>().context("parsing seconds part")?;
-    dbg!(secs);
     if parts.len() == 1 {
         return Ok(time::Duration::from_secs(secs));
     }
     secs += parts[1].parse::<u64>().context("parsing minutes part")? * 60;
-    dbg!(secs);
     if parts.len() == 2 {
         return Ok(time::Duration::from_secs(secs));
     }
     secs += parts[2].parse::<u64>().context("parsing hours part")? * 60 * 60;
-    dbg!(secs);
     if parts.len() == 3 {
         return Ok(time::Duration::from_secs(secs));
     }
     secs += parts[3].parse::<u64>().context("parsing days part")? * 60 * 60 * 24;
-    dbg!(secs);
     if parts.len() != 4 {
         bail!("colon duration cannot have more than 4 parts");
     }
