@@ -55,6 +55,59 @@ fn happy_path() -> anyhow::Result<()> {
 
 #[test]
 #[timeout(30000)]
+fn ttl_stale_timer_does_not_reap_replacement_session() -> anyhow::Result<()> {
+    let mut daemon_proc = support::daemon::Proc::new("norc.toml", DaemonArgs::default())
+        .context("starting daemon proc")?;
+
+    let ttl = time::Duration::from_secs(2);
+    let setup_started_at = time::Instant::now();
+
+    // create a session with a short ttl
+    let mut attach_proc = daemon_proc
+        .attach("sh1", AttachArgs { ttl: Some(ttl), ..Default::default() })
+        .context("starting attach proc")?;
+    let mut line_matcher = attach_proc.line_matcher()?;
+    attach_proc.run_cmd("echo hi")?;
+    line_matcher.scan_until_re("hi$")?;
+
+    // kill it before the ttl expires
+    let kill_out = daemon_proc.kill(vec![String::from("sh1")])?;
+    assert!(kill_out.status.success(), "kill failed");
+    daemon_proc.wait_until_list_matches(|stdout| !stdout.contains("sh1"))?;
+
+    // create a new session with the same name and no ttl
+    let mut attach_proc2 =
+        daemon_proc.attach("sh1", AttachArgs::default()).context("starting second attach proc")?;
+    let mut line_matcher2 = attach_proc2.line_matcher()?;
+    attach_proc2.run_cmd("echo hi2")?;
+    line_matcher2.scan_until_re("hi2$")?;
+
+    // If setup was so slow that the original ttl already expired, the test
+    // can't prove anything; better to fail loudly than to pass vacuously.
+    assert!(
+        setup_started_at.elapsed() < ttl,
+        "test setup outlived the ttl, increase the ttl in this test"
+    );
+
+    // sleep long enough for the original (stale) ttl timer to fire
+    thread::sleep(ttl - setup_started_at.elapsed() + time::Duration::from_millis(500));
+
+    // the replacement session must not have been reaped by the stale timer
+    let listout = daemon_proc.list()?;
+    assert!(
+        String::from_utf8_lossy(listout.stdout.as_slice()).contains("sh1"),
+        "replacement session was reaped by the stale ttl timer"
+    );
+
+    // and its shell must still be responsive
+    attach_proc2.run_cmd("echo hi3")?;
+    line_matcher2.scan_until_re("hi3$")?;
+
+    Ok(())
+}
+
+#[test]
+#[timeout(30000)]
 fn custom_cmd() -> anyhow::Result<()> {
     let mut daemon_proc = support::daemon::Proc::new("norc.toml", DaemonArgs::default())
         .context("starting daemon proc")?;

@@ -74,7 +74,7 @@ pub struct Server {
     /// the main thread to become available to accept new connections.
     shells: Arc<Mutex<HashMap<String, Box<shell::Session>>>>,
     runtime_dir: PathBuf,
-    register_new_reapable_session: crossbeam_channel::Sender<(String, Instant)>,
+    register_new_reapable_session: crossbeam_channel::Sender<(String, Instant, libc::pid_t)>,
     hooks: Box<dyn hooks::Hooks + Send + Sync>,
     events_bus: Arc<events::EventBus>,
     daily_messenger: Arc<show_motd::DailyMessenger>,
@@ -1167,7 +1167,11 @@ impl Server {
         if let Some(ttl_secs) = header.ttl_secs {
             info!("registering session with ttl with the reaper");
             self.register_new_reapable_session
-                .send((header.name.clone(), Instant::now().add(Duration::from_secs(ttl_secs))))
+                .send((
+                    header.name.clone(),
+                    Instant::now().add(Duration::from_secs(ttl_secs)),
+                    child_pid,
+                ))
                 .context("sending reapable session registration msg")?;
         }
 
