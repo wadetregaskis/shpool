@@ -411,6 +411,44 @@ fn echo_sentinel() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Regression test: events subscribers that disconnect while no events
+// are flowing must be reaped promptly. The sink used to only poll
+// subscribers with pending bytes, so idle disconnected subscribers
+// held daemon fds until the next event happened to be published.
+#[test]
+#[timeout(30000)]
+fn idle_events_subscribers_reaped() -> anyhow::Result<()> {
+    let daemon_proc = support::daemon::Proc::new(
+        "norc.toml",
+        DaemonArgs { listen_events: false, ..DaemonArgs::default() },
+    )
+    .context("starting daemon proc")?;
+    let pid = daemon_proc.proc.as_ref().unwrap().id();
+
+    let count_fds = |pid: u32| -> anyhow::Result<usize> {
+        let out =
+            Command::new("lsof").arg("-p").arg(pid.to_string()).output().context("running lsof")?;
+        Ok(String::from_utf8_lossy(&out.stdout).lines().count())
+    };
+
+    let events_socket = daemon_proc.events_socket_path();
+    let baseline = count_fds(pid)?;
+
+    // connect a batch of subscribers and make sure the daemon took them
+    let conns: Vec<UnixStream> =
+        (0..20).map(|_| UnixStream::connect(&events_socket)).collect::<Result<_, _>>()?;
+    support::wait_until(|| Ok(count_fds(pid)? >= baseline + 20))
+        .context("daemon never accepted the subscribers")?;
+
+    // disconnect them all; with no events flowing, the daemon must still
+    // notice and release their fds
+    drop(conns);
+    support::wait_until(|| Ok(count_fds(pid)? <= baseline + 2))
+        .context("daemon held on to disconnected idle subscribers")?;
+
+    Ok(())
+}
+
 #[test]
 #[timeout(30000)]
 fn allows_dynamic_log_adjustments() -> anyhow::Result<()> {

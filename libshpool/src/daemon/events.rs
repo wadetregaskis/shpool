@@ -257,8 +257,16 @@ impl Sink {
             for (i, sub) in subs.iter().enumerate() {
                 if sub.wants_pollout() {
                     fds.push(PollFd::new(sub.as_fd(), PollFlags::POLLOUT));
-                    sub_pollfd_idx.push(i);
+                } else {
+                    // The events stream is one-way, so readability on a
+                    // subscriber means EOF (it disconnected) or out-of-spec
+                    // junk. Polling for POLLIN lets us reap disconnected
+                    // idle subscribers promptly instead of holding their
+                    // fds until the next event gets published. (POLLHUP
+                    // alone is not reliable for this across platforms.)
+                    fds.push(PollFd::new(sub.as_fd(), PollFlags::POLLIN));
                 }
+                sub_pollfd_idx.push(i);
             }
 
             match poll::poll(&mut fds, PollTimeout::NONE) {
@@ -374,6 +382,28 @@ impl Sink {
                     if let Err(e) = subs[i].drive() {
                         info!("events subscriber gone: {:?}", e);
                         subs[i].dropped = true;
+                    }
+                } else if revents.contains(PollFlags::POLLIN) {
+                    // One-way stream: readable means EOF (reap it) or junk
+                    // bytes from an out-of-spec client (discard them, lest
+                    // POLLIN re-fires forever).
+                    let mut scratch = [0u8; 256];
+                    loop {
+                        match io::Read::read(&mut &subs[i].stream, &mut scratch) {
+                            Ok(0) => {
+                                info!("events subscriber gone: EOF");
+                                subs[i].dropped = true;
+                                break;
+                            }
+                            Ok(_) => continue,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) => {
+                                info!("events subscriber gone: {:?}", e);
+                                subs[i].dropped = true;
+                                break;
+                            }
+                        }
                     }
                 }
             }
