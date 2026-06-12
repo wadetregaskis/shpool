@@ -143,6 +143,32 @@ fn one_session() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Regression test: the NAME column header must be padded to the same
+// width as the session names so the STATUS column lines up.
+#[test]
+#[timeout(30000)]
+fn columns_align() -> anyhow::Result<()> {
+    let mut daemon_proc = support::daemon::Proc::new("norc.toml", DaemonArgs::default())
+        .context("starting daemon proc")?;
+    let bidi_enter_w = daemon_proc.events.take().unwrap().waiter(["daemon-bidi-stream-enter"]);
+
+    let _sess1 = daemon_proc.attach("a-fairly-long-session-name", Default::default())?;
+
+    daemon_proc.events = Some(bidi_enter_w.wait_final_event("daemon-bidi-stream-enter")?);
+
+    let out = daemon_proc.list()?;
+    assert!(out.status.success(), "list proc did not exit successfully");
+
+    let stdout = String::from_utf8_lossy(&out.stdout[..]);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(lines.len() >= 2, "expected a header and one row, got: {stdout:?}");
+    let header_tab = lines[0].find('\t').context("no tab in header")?;
+    let row_tab = lines[1].find('\t').context("no tab in row")?;
+    assert_eq!(header_tab, row_tab, "status column misaligned between header and rows: {stdout:?}");
+
+    Ok(())
+}
+
 #[test]
 #[timeout(30000)]
 fn two_sessions() -> anyhow::Result<()> {

@@ -41,16 +41,23 @@ pub fn run(socket: PathBuf, json_output: bool) -> anyhow::Result<()> {
     if json_output {
         println!("{}", serde_json::to_string_pretty(&reply)?);
     } else {
-        let longest_session_name_len =
-            reply.sessions.iter().map(|s| s.name.len()).max().unwrap_or(0);
+        // Pad the header to the same width as the names (counting chars,
+        // not bytes, so multibyte names don't skew the column), otherwise
+        // the STATUS column ends up at a different tab stop than the
+        // header's.
+        let name_header = "NAME";
+        let col_width = reply
+            .sessions
+            .iter()
+            .map(|s| s.name.chars().count())
+            .chain([name_header.chars().count()])
+            .max()
+            .unwrap_or(0);
 
-        println!("NAME\tSTATUS");
+        println!("{name_header:<col_width$}\tSTATUS");
         for session in reply.sessions.iter() {
-            let mut name = session.name.clone();
-            while name.len() < longest_session_name_len {
-                name.push(' ');
-            }
-            println!("{}\t{}", name, session.status);
+            let pad = col_width.saturating_sub(session.name.chars().count());
+            println!("{}{}\t{}", session.name, " ".repeat(pad), session.status);
         }
     }
 
