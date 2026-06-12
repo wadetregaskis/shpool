@@ -297,6 +297,11 @@ pub struct SentinelScanner {
     scanner: Trie<u8, (), Vec<Option<usize>>>,
     cursor: TrieCursor,
     num_matches: usize,
+    /// The bytes of the current partial match, bounded by the sentinel
+    /// length. Used to restart matching when a partial match fails on a
+    /// byte that could itself sit inside a fresh match (e.g. a sentinel
+    /// directly preceded by a prefix of itself).
+    history: Vec<u8>,
 }
 
 impl SentinelScanner {
@@ -305,20 +310,41 @@ impl SentinelScanner {
         let mut scanner = Trie::new();
         scanner.insert(sentinel.bytes(), ());
 
-        SentinelScanner { scanner, cursor: TrieCursor::Start, num_matches: 0 }
+        SentinelScanner { scanner, cursor: TrieCursor::Start, num_matches: 0, history: vec![] }
     }
 
     // Pump the given byte through the scanner, returning true if the underlying
     // shell has finished printing the sentinel value.
     pub fn transition(&mut self, byte: u8) -> bool {
+        self.history.push(byte);
         self.cursor = self.scanner.advance(self.cursor, byte);
         match self.cursor {
             TrieCursor::NoMatch => {
+                // The pending match failed, but a suffix of it (ending at
+                // the current byte) may begin a fresh match; resume from
+                // the longest such suffix.
+                let hlen = self.history.len();
+                for suffix_len in (1..hlen).rev() {
+                    let mut cursor = TrieCursor::Start;
+                    for b in self.history[hlen - suffix_len..].iter() {
+                        cursor = self.scanner.advance(cursor, *b);
+                        if let TrieCursor::NoMatch = cursor {
+                            break;
+                        }
+                    }
+                    if let TrieCursor::Match { .. } = cursor {
+                        self.cursor = cursor;
+                        self.history.drain(..hlen - suffix_len);
+                        return false;
+                    }
+                }
                 self.cursor = TrieCursor::Start;
+                self.history.clear();
                 false
             }
             TrieCursor::Match { is_partial, .. } if !is_partial => {
                 self.cursor = TrieCursor::Start;
+                self.history.clear();
                 self.num_matches += 1;
                 debug!("got prompt sentinel match #{}", self.num_matches);
                 self.num_matches == 1
@@ -334,6 +360,32 @@ mod test {
 
     fn replies_for(answerer: &mut TerminalQueryAnswerer, bytes: &[u8]) -> Vec<&'static [u8]> {
         bytes.iter().filter_map(|b| answerer.transition(*b)).collect()
+    }
+
+    #[test]
+    fn test_sentinel_scanner_restart() {
+        // a failed partial match must not eat the start of a real
+        // sentinel: here the output contains a prefix of the sentinel
+        // immediately followed by the real thing
+        let mut scanner = SentinelScanner::new(STARTUP_SENTINEL);
+        let input = format!("SHPOOL_{STARTUP_SENTINEL} trailing");
+        let mut matched = false;
+        for byte in input.bytes() {
+            if scanner.transition(byte) {
+                matched = true;
+            }
+        }
+        assert!(matched, "sentinel preceded by a prefix of itself was missed");
+
+        // plain matches still work
+        let mut scanner = SentinelScanner::new(STARTUP_SENTINEL);
+        let input = format!("some banner {STARTUP_SENTINEL} more");
+        assert!(input.bytes().any(|b| scanner.transition(b)));
+
+        // and only the first match fires
+        let mut scanner = SentinelScanner::new(STARTUP_SENTINEL);
+        let input = format!("{STARTUP_SENTINEL}{STARTUP_SENTINEL}");
+        assert_eq!(input.bytes().filter(|b| scanner.transition(*b)).count(), 1);
     }
 
     #[test]
