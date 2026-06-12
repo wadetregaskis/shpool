@@ -594,6 +594,40 @@ fn explicit_exit() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Regression test: attaching from a working directory that has been
+// deleted must still work when the cwd is not actually needed (the
+// daemon starts the shell in $HOME by default). Reattaching from a
+// stale directory is a core use case for a session persistence tool.
+#[test]
+#[timeout(30000)]
+fn attach_from_deleted_cwd() -> anyhow::Result<()> {
+    let daemon_proc = support::daemon::Proc::new("norc.toml", DaemonArgs::default())
+        .context("starting daemon proc")?;
+
+    let doomed_dir = daemon_proc.tmp_dir.path().join("doomed");
+    fs::create_dir_all(&doomed_dir)?;
+
+    let out = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!(
+            "cd '{}' && rmdir '{}' && exec '{}' --socket '{}' --no-daemonize attach -c true sh1",
+            doomed_dir.display(),
+            doomed_dir.display(),
+            support::shpool_bin()?.display(),
+            daemon_proc.socket_path.display(),
+        ))
+        .output()
+        .context("running attach from deleted cwd")?;
+
+    assert!(
+        out.status.success(),
+        "attach from deleted cwd failed: stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    Ok(())
+}
+
 // Test the attach process getting killed, then re-attaching to the
 // same shell session.
 #[ignore] // this test is flaky in ci. TODO: re-enable

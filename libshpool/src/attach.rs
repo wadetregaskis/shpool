@@ -260,14 +260,19 @@ impl Attach {
         }
         info!("local env keys: {local_env_keys:?}");
 
-        let cwd = String::from(env::current_dir().context("getting cwd")?.to_string_lossy());
+        // Resolve the cwd lazily: it is only needed when the user asked
+        // for it, and attaching from a deleted directory should still
+        // work in all the other cases.
+        let cwd = || -> anyhow::Result<String> {
+            Ok(String::from(env::current_dir().context("getting cwd")?.to_string_lossy()))
+        };
         let default_dir =
             self.config_manager.get().default_dir.clone().unwrap_or(String::from("$HOME"));
         let start_dir = match (default_dir.as_str(), resolved.dir.as_deref()) {
-            (".", None) => Some(cwd),
+            (".", None) => Some(cwd()?),
             ("$HOME", None) => None,
             (d, None) => Some(String::from(d)),
-            (_, Some(".")) => Some(cwd),
+            (_, Some(".")) => Some(cwd()?),
             (_, Some(d)) => Some(String::from(d)),
         };
 
