@@ -79,6 +79,13 @@ pub struct Bindings {
     sequences: Trie<ChordAtom, Action, Vec<Option<usize>>>,
     /// The current match state in the sequences trie.
     sequences_cursor: TrieCursor,
+    /// The most recent chord atoms, bounded by the longest binding
+    /// sequence. Used to restart matching when a pending sequence
+    /// fails on a chord that could itself begin a fresh match (e.g.
+    /// a double-tapped prefix chord).
+    atom_history: Vec<ChordAtom>,
+    /// The number of chords in the longest binding sequence.
+    max_seq_len: usize,
 }
 
 /// The result of advancing the binding engine by a single byte.
@@ -87,6 +94,21 @@ pub enum BindingResult {
     NoMatch,
     Partial,
     Match(Action),
+    /// The pending partial match failed, but its tail (current byte
+    /// included) begins a fresh partial match. `keep` counts the pending
+    /// bytes that remain live, current byte included; the pending bytes
+    /// before those are dead and should be forwarded to the shell.
+    RestartPartial {
+        keep: usize,
+    },
+    /// The pending partial match failed, but a suffix of it (ending at
+    /// the current byte) completes a different binding spanning `len`
+    /// bytes. Pending bytes before the binding are dead and should be
+    /// forwarded to the shell.
+    RestartMatch {
+        action: Action,
+        len: usize,
+    },
 }
 
 /// A ChordAtom is a lightweight type that represents a Chord within
@@ -124,11 +146,13 @@ impl Bindings {
         let mut chord_atom_counter: usize = 0;
         let mut chord_atom_tab = HashMap::new();
 
+        let mut max_seq_len = 1;
         let tokenizer = Lexer::new();
         for (binding_src, action) in bindings.into_iter() {
             let tokens =
                 tokenizer.tokenize(binding_src.chars()).context("tokenizing keybinding")?;
             let sequence = parse(tokens).context("parsing keybinding")?;
+            max_seq_len = max_seq_len.max(sequence.0.len());
             for chord in sequence.0.iter() {
                 // resolving the key code will also check the validity
                 let code = chord.key_code()?;
@@ -156,6 +180,8 @@ impl Bindings {
             chords_cursor: TrieCursor::Start,
             sequences,
             sequences_cursor: TrieCursor::Start,
+            atom_history: vec![],
+            max_seq_len,
         })
     }
 
@@ -165,14 +191,21 @@ impl Bindings {
     pub fn transition(&mut self, byte: u8) -> BindingResult {
         self.chords_cursor = self.chords.advance(self.chords_cursor, byte);
         if let Some(chord_atom) = self.chords.get(self.chords_cursor) {
+            let chord_atom = *chord_atom;
             self.chords_cursor = TrieCursor::Start;
 
-            self.sequences_cursor = self.sequences.advance(self.sequences_cursor, *chord_atom);
+            self.atom_history.push(chord_atom);
+            if self.atom_history.len() > self.max_seq_len {
+                self.atom_history.remove(0);
+            }
+
+            self.sequences_cursor = self.sequences.advance(self.sequences_cursor, chord_atom);
             match self.sequences_cursor {
                 TrieCursor::Match { is_partial, .. } if is_partial => BindingResult::Partial,
                 TrieCursor::Match { .. } => {
                     let cursor = self.sequences_cursor;
                     self.sequences_cursor = TrieCursor::Start;
+                    self.atom_history.clear();
                     if let Some(action) = self.sequences.get(cursor) {
                         BindingResult::Match(*action)
                     } else {
@@ -180,8 +213,11 @@ impl Bindings {
                     }
                 }
                 _ => {
-                    self.sequences_cursor = TrieCursor::Start;
-                    BindingResult::NoMatch
+                    // The pending sequence failed on this chord, but a
+                    // suffix of the recent chords (ending here) may begin
+                    // a fresh match — most commonly a double-tapped
+                    // prefix chord.
+                    self.restart_from_history()
                 }
             }
         } else {
@@ -191,10 +227,48 @@ impl Bindings {
                     // no match, reset
                     self.sequences_cursor = TrieCursor::Start;
                     self.chords_cursor = TrieCursor::Start;
+                    self.atom_history.clear();
                     BindingResult::NoMatch
                 }
             }
         }
+    }
+
+    /// After the pending sequence fails on a chord, look for the longest
+    /// suffix of the recent chord history (ending at the current chord)
+    /// that is itself a valid start of a binding sequence, and resume
+    /// matching from there.
+    fn restart_from_history(&mut self) -> BindingResult {
+        let hlen = self.atom_history.len();
+        for suffix_len in (1..=hlen).rev() {
+            let mut cursor = TrieCursor::Start;
+            for atom in self.atom_history[hlen - suffix_len..].iter() {
+                cursor = self.sequences.advance(cursor, *atom);
+                if let TrieCursor::NoMatch = cursor {
+                    break;
+                }
+            }
+            match cursor {
+                TrieCursor::Match { is_partial: true, .. } => {
+                    self.sequences_cursor = cursor;
+                    self.atom_history.drain(..hlen - suffix_len);
+                    return BindingResult::RestartPartial { keep: suffix_len };
+                }
+                TrieCursor::Match { is_partial: false, .. } => {
+                    if let Some(action) = self.sequences.get(cursor) {
+                        let action = *action;
+                        self.sequences_cursor = TrieCursor::Start;
+                        self.atom_history.clear();
+                        return BindingResult::RestartMatch { action, len: suffix_len };
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        self.sequences_cursor = TrieCursor::Start;
+        self.atom_history.clear();
+        BindingResult::NoMatch
     }
 }
 
@@ -614,6 +688,84 @@ mod test {
             let got = parse(tokens)?;
             assert_eq!(got, want);
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_restart_after_failed_prefix() -> anyhow::Result<()> {
+        // (bindings, input bytes, expected final output)
+        let cases = vec![
+            (
+                // double-tapping the prefix chord must not eat the binding
+                vec![("Ctrl-Space Ctrl-q", Action::Detach)],
+                vec![0u8, 0, 17],
+                BindingResult::Match(Action::Detach),
+            ),
+            (
+                vec![("a b", Action::Detach)],
+                "aab".bytes().collect::<Vec<_>>(),
+                BindingResult::Match(Action::Detach),
+            ),
+            (
+                // restart must consider the longest live suffix, not just
+                // the current byte
+                vec![("a a b", Action::Detach)],
+                "aaab".bytes().collect::<Vec<_>>(),
+                BindingResult::Match(Action::Detach),
+            ),
+            (
+                // no false positives: the tail does not begin a binding
+                vec![("a b", Action::Detach)],
+                "xb".bytes().collect::<Vec<_>>(),
+                BindingResult::NoMatch,
+            ),
+            (
+                // an unbound byte still kills the pending sequence
+                vec![("a b", Action::Detach)],
+                "axb".bytes().collect::<Vec<_>>(),
+                BindingResult::NoMatch,
+            ),
+        ];
+
+        for (bindings_mapping, keypresses, want_final) in cases.into_iter() {
+            let mut bindings = Bindings::new(bindings_mapping)?;
+            let mut got_final = BindingResult::NoMatch;
+            for byte in keypresses.into_iter() {
+                got_final = bindings.transition(byte);
+            }
+            assert_eq!(got_final, want_final);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_restart_result_shapes() -> anyhow::Result<()> {
+        // double-tapped prefix: the second prefix chord restarts a fresh
+        // one-chord partial match
+        let mut bindings = Bindings::new(vec![("Ctrl-Space Ctrl-q", Action::Detach)])?;
+        assert_eq!(bindings.transition(0), BindingResult::Partial);
+        assert_eq!(bindings.transition(0), BindingResult::RestartPartial { keep: 1 });
+        assert_eq!(bindings.transition(17), BindingResult::Match(Action::Detach));
+
+        // the restart must keep the longest live suffix, not just the
+        // current chord
+        let mut bindings = Bindings::new(vec![("a a b", Action::Detach)])?;
+        assert_eq!(bindings.transition(b'a'), BindingResult::Partial);
+        assert_eq!(bindings.transition(b'a'), BindingResult::Partial);
+        assert_eq!(bindings.transition(b'a'), BindingResult::RestartPartial { keep: 2 });
+        assert_eq!(bindings.transition(b'b'), BindingResult::Match(Action::Detach));
+
+        // a failed sequence whose suffix completes a different binding
+        // outright fires that binding
+        let mut bindings = Bindings::new(vec![("b a c", Action::NoOp), ("a b", Action::Detach)])?;
+        assert_eq!(bindings.transition(b'b'), BindingResult::Partial);
+        assert_eq!(bindings.transition(b'a'), BindingResult::Partial);
+        assert_eq!(
+            bindings.transition(b'b'),
+            BindingResult::RestartMatch { action: Action::Detach, len: 2 }
+        );
 
         Ok(())
     }

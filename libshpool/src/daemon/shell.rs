@@ -854,6 +854,60 @@ impl SessionInner {
                             Partial => {
                                 partial_keybinding.push(*byte);
                             }
+                            RestartPartial { keep } => {
+                                // The pending bytes failed to complete a
+                                // binding, but the input tail (current byte
+                                // included) begins a fresh partial match.
+                                // Dead pending bytes withheld from previous
+                                // buffers must be written out now; dead
+                                // bytes within this buffer just flow
+                                // through with the rest of the chunk.
+                                let dead = partial_keybinding.len() + 1 - keep;
+                                let from_prev = partial_keybinding.len().saturating_sub(i);
+                                let dead_from_prev = dead.min(from_prev);
+                                if dead_from_prev > 0 {
+                                    debug!(
+                                        "flushing dead partial keybinding_len={} keep={}",
+                                        partial_keybinding.len(),
+                                        keep
+                                    );
+                                    master_writer
+                                        .write_all(&partial_keybinding[..dead_from_prev])
+                                        .context("flushing dead partial keybinding")?;
+                                }
+                                let kept_old = keep - 1;
+                                let plen = partial_keybinding.len();
+                                partial_keybinding.drain(..plen - kept_old);
+                                partial_keybinding.push(*byte);
+                            }
+                            RestartMatch { action, len: binding_len } => {
+                                info!("{:?} keybinding action fired (restart)", action);
+                                // Dead pending bytes withheld from previous
+                                // buffers must be written out; then snip the
+                                // in-buffer portion of the matched binding.
+                                let dead = partial_keybinding.len() + 1 - binding_len;
+                                let from_prev = partial_keybinding.len().saturating_sub(i);
+                                let dead_from_prev = dead.min(from_prev);
+                                if dead_from_prev > 0 {
+                                    master_writer
+                                        .write_all(&partial_keybinding[..dead_from_prev])
+                                        .context("flushing dead partial keybinding")?;
+                                }
+                                let in_buf_len = binding_len.min(i + 1);
+                                debug!("snipping restart keybinding in_buf_len={in_buf_len} i={i}");
+                                snip_sections.push((in_buf_len, i));
+                                partial_keybinding.clear();
+
+                                use keybindings::Action::*;
+                                match action {
+                                    Detach => {
+                                        self.action_detach()?;
+                                        debug!("exiting client->shell thread after detach");
+                                        return Ok(());
+                                    }
+                                    NoOp => {}
+                                }
+                            }
                             Match(action) => {
                                 info!("{:?} keybinding action fired", action);
                                 let keybinding_len = partial_keybinding.len() + 1;

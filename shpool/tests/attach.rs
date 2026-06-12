@@ -471,6 +471,42 @@ fn bounce() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Regression test: double-tapping the prefix chord must not eat the
+// detach binding. The engine used to discard the failing chord without
+// re-considering it as the start of a fresh match.
+#[test]
+#[timeout(30000)]
+fn default_keybinding_detach_after_double_prefix() -> anyhow::Result<()> {
+    let mut daemon_proc = support::daemon::Proc::new("norc.toml", DaemonArgs::default())
+        .context("starting daemon proc")?;
+    let mut waiter = daemon_proc.events.take().unwrap().waiter(["daemon-bidi-stream-done"]);
+
+    let mut a1 = daemon_proc.attach("sess", Default::default()).context("starting attach proc")?;
+    let mut lm1 = a1.line_matcher()?;
+
+    a1.run_cmd("export MYVAR=someval")?;
+    a1.run_cmd("echo $MYVAR")?;
+    lm1.scan_until_re("someval$")?;
+
+    a1.run_raw(vec![0, 0, 17])?; // Ctrl-Space Ctrl-Space Ctrl-q
+
+    // wait() will close this, so we'll snatch it to prevent that.
+    let _a1_stdin = a1.proc.stdin.take();
+    let exit_status = a1.proc.wait()?;
+    assert!(exit_status.success());
+
+    waiter.wait_event("daemon-bidi-stream-done")?;
+
+    let mut a2 =
+        daemon_proc.attach("sess", Default::default()).context("starting attach proc 2")?;
+    let mut lm2 = a2.line_matcher()?;
+
+    a2.run_cmd("echo $MYVAR")?;
+    lm2.scan_until_re("someval$")?;
+
+    Ok(())
+}
+
 #[test]
 #[timeout(30000)]
 fn two_at_once() -> anyhow::Result<()> {
