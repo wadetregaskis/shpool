@@ -708,6 +708,40 @@ fn output_flood() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Regression test: when a CLI command fails, the error must be visible
+// on stderr. Errors used to be reported only through tracing, which is
+// discarded for CLI commands unless --log-file is passed, so failures
+// like dialing a stale socket exited 1 with no output whatsoever.
+#[test]
+#[timeout(30000)]
+fn attach_error_prints_to_stderr() -> anyhow::Result<()> {
+    let tmp_dir = tmpdir::Dir::new("/tmp/shpool-test")?;
+    let socket_path = tmp_dir.path().join("shpool.socket");
+    {
+        // bind and immediately drop the listener to leave a stale
+        // socket file with nothing listening on it
+        let _listener = std::os::unix::net::UnixListener::bind(&socket_path)?;
+    }
+
+    let out = Command::new(support::shpool_bin()?)
+        .arg("--socket")
+        .arg(&socket_path)
+        .arg("--no-daemonize")
+        .arg("attach")
+        .arg("sh1")
+        .output()
+        .context("running attach against stale socket")?;
+
+    assert!(!out.status.success(), "attach unexpectedly succeeded");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("connecting to daemon"),
+        "expected a connection error on stderr, got: {stderr:?}"
+    );
+
+    Ok(())
+}
+
 #[test]
 #[timeout(30000)]
 fn force_attach() -> anyhow::Result<()> {

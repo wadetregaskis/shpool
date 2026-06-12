@@ -459,6 +459,7 @@ pub unsafe fn run(
         test_hooks::TEST_HOOK_SERVER.wait_for_connect()?;
     }
 
+    let is_daemon = matches!(args.command, Commands::Daemon);
     let res: anyhow::Result<()> = match args.command {
         Commands::Version => return Err(anyhow!("wrapper binary must handle version")),
         Commands::Daemon => daemon::run(
@@ -481,6 +482,13 @@ pub unsafe fn run(
 
     if let Err(err) = res {
         error!("{:?}", err);
+        // For CLI commands, tracing output is discarded unless the user
+        // passed --log-file, so the error has to go to stderr directly
+        // in order to be seen at all. The daemon already logs to stderr
+        // by default, so there it would just be a duplicate.
+        if !is_daemon {
+            eprintln!("error: {err:?}");
+        }
         std::process::exit(1);
     }
 
