@@ -331,7 +331,7 @@ impl Server {
             };
 
             info!("starting bidi stream loop");
-            match inner.bidi_stream(conn_id, init_tty_size, child_exit_notifier) {
+            match inner.bidi_stream(conn_id, init_tty_size, Arc::clone(&child_exit_notifier)) {
                 Ok(done) => {
                     child_done = done;
                 }
@@ -350,10 +350,17 @@ impl Server {
                 {
                     let _s = span!(Level::INFO, "2_lock(shells)").entered();
                     let mut shells = self.shells.lock();
-                    // The publish below is gated on `is_some()` because a
-                    // concurrent kill or reaper may have already removed the
-                    // entry (and published) while we were waiting for the lock.
-                    if shells.remove(&header.name).is_some() {
+                    // A concurrent kill or reaper may have already removed the
+                    // entry (and published) while we were waiting for the lock,
+                    // and a same-named replacement session may even have been
+                    // created since then, so only remove the entry if it is
+                    // still the session we were streaming for.
+                    let is_ours = shells
+                        .get(&header.name)
+                        .map(|s| Arc::ptr_eq(&s.child_exit_notifier, &child_exit_notifier))
+                        .unwrap_or(false);
+                    if is_ours {
+                        shells.remove(&header.name);
                         self.events_bus.publish(&events::Event::SessionRemoved);
                     }
                 }
@@ -374,9 +381,13 @@ impl Server {
                     let _s = span!(Level::INFO, "disconnect_lock(shells)").entered();
                     let shells = self.shells.lock();
                     if let Some(session) = shells.get(&header.name) {
-                        session.lifecycle_timestamps.lock().last_disconnected_at =
-                            Some(time::SystemTime::now());
-                        self.events_bus.publish(&events::Event::SessionDetached);
+                        // Guard against acting on a same-named replacement
+                        // session created while we were tearing down.
+                        if Arc::ptr_eq(&session.child_exit_notifier, &child_exit_notifier) {
+                            session.lifecycle_timestamps.lock().last_disconnected_at =
+                                Some(time::SystemTime::now());
+                            self.events_bus.publish(&events::Event::SessionDetached);
+                        }
                     }
                 }
                 if let Err(err) = self.hooks.on_client_disconnect(&header.name) {

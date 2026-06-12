@@ -84,6 +84,58 @@ fn list_not_blocked_by_slow_shell_spawn() -> anyhow::Result<()> {
     }
 }
 
+/// Regression test for a race where the bidi-stream unwind in handle_attach
+/// removes a same-named *replacement* session from the session table.
+///
+/// Sequence: a session's shell is killed (e.g. `shpool kill`), which removes
+/// the table entry, but the old handle_attach thread is still tearing down.
+/// A new same-named session is created and inserted. The old thread then
+/// finishes its teardown and blindly does `shells.remove(name)`, clobbering
+/// the replacement session's entry. The replacement shell keeps running but
+/// is no longer listed and can never be reattached.
+#[test]
+#[timeout(30000)]
+fn kill_then_quick_reattach_does_not_orphan_replacement() -> anyhow::Result<()> {
+    let mut daemon_proc = support::daemon::Proc::new("norc.toml", DaemonArgs::default())
+        .context("starting daemon proc")?;
+
+    // session 1: attach and wait for it to be streaming
+    let _attach_proc =
+        daemon_proc.attach("sh1", Default::default()).context("starting attach proc")?;
+    daemon_proc.await_event("daemon-bidi-stream-enter")?;
+
+    // pause the old handle_attach thread right after its bidi stream ends,
+    // before it runs its session table cleanup
+    daemon_proc.send_event_command("pause-at daemon-bidi-stream-done")?;
+
+    // kill the session; handle_kill removes the table entry immediately,
+    // and the old handle_attach thread starts tearing down and hits the pause
+    let kill_out = daemon_proc.kill(vec![String::from("sh1")])?;
+    assert!(kill_out.status.success(), "kill failed");
+    daemon_proc.await_event("paused-at daemon-bidi-stream-done")?;
+
+    // create a replacement session with the same name while the old
+    // handle_attach thread is still paused mid-teardown
+    let mut attach_proc2 =
+        daemon_proc.attach("sh1", Default::default()).context("starting second attach proc")?;
+    let mut line_matcher2 = attach_proc2.line_matcher()?;
+    attach_proc2.run_cmd("echo hi2")?;
+    line_matcher2.scan_until_re("hi2$")?;
+
+    // let the old handle_attach thread finish its teardown
+    daemon_proc.send_event_command("release daemon-bidi-stream-done")?;
+    std::thread::sleep(Duration::from_millis(500));
+
+    // the replacement session must still be registered
+    let list_out = daemon_proc.list()?;
+    assert!(
+        String::from_utf8_lossy(list_out.stdout.as_slice()).contains("sh1"),
+        "the replacement session was clobbered by the old session's teardown"
+    );
+
+    Ok(())
+}
+
 /// Regression test for a bug where shpool would loop forever if the shell
 /// exited immediately during startup while we were waiting for the
 /// startup sentinel.
