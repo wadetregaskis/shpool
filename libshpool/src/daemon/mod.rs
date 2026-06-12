@@ -69,12 +69,28 @@ pub fn run(
     info!("\n\n======================== STARTING DAEMON ============================\n\n");
 
     let events_socket = events::socket_path(&socket);
+    let activation_socket = systemd::activation_socket();
+
+    // Spawn the signal handler thread before either socket exists. Both
+    // sockets need explicit cleanup on signal exit because the process
+    // exits before any RAII guard can run -- the signal path bypasses the
+    // sink's RAII socket cleanup, so it stays as a belt-and-suspenders
+    // unlink. Installing the handler before binding matters: the moment
+    // the control socket is connectable, clients consider the daemon up
+    // and a term signal must already clean up properly.
+    let mut socks_to_clean: Vec<PathBuf> = vec![events_socket.clone()];
+    if activation_socket.is_err() {
+        // we bind and own the control socket ourselves
+        socks_to_clean.push(socket.clone());
+    }
+    signals::Handler::new(socks_to_clean).spawn().context("spawning signal handler")?;
+
     let (events_bus, _events_handle) =
         events::EventBus::start(events_socket.clone()).context("starting events bus")?;
     let server =
         server::Server::new(config_manager, hooks, runtime_dir, log_level_handle, events_bus)?;
 
-    let (cleanup_socket, listener) = match systemd::activation_socket() {
+    let (cleanup_socket, listener) = match activation_socket {
         Ok(l) => {
             info!("using systemd activation socket");
             (None, l)

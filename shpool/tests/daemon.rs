@@ -254,6 +254,7 @@ fn cleanup_socket() -> anyhow::Result<()> {
     daemon_proc.proc_wait()?;
 
     assert!(!path::Path::new(&daemon_proc.socket_path).exists());
+    assert!(!daemon_proc.events_socket_path().exists());
     Ok(())
 }
 
