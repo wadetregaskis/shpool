@@ -361,6 +361,48 @@ fn orphaned_detach_ack_does_not_wedge_session() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Regression test for a spurious detach when a heartbeat ack runs late.
+///
+/// The heartbeat thread deliberately tolerates send timeouts because the
+/// shell->client thread can be busy for a while (the code comments call
+/// out minute-long session-restore renders), but it treated a late ACK
+/// as a fatal error, tearing down the whole bidi stream and detaching a
+/// perfectly healthy client.
+#[test]
+#[timeout(30000)]
+fn slow_heartbeat_ack_does_not_detach_client() -> anyhow::Result<()> {
+    let mut daemon_proc = support::daemon::Proc::new("norc.toml", DaemonArgs::default())
+        .context("starting daemon proc")?;
+
+    let mut attach_proc =
+        daemon_proc.attach("sess", Default::default()).context("starting attach proc")?;
+    daemon_proc.await_event("daemon-bidi-stream-enter")?;
+    let mut lm = attach_proc.line_matcher()?;
+    attach_proc.run_cmd("echo ready")?;
+    lm.scan_until_re("ready$")?;
+
+    // Pause the shell->client thread right before it acks a heartbeat,
+    // long enough for the heartbeat thread's ack wait to time out.
+    daemon_proc.send_event_command("pause-at shell-to-client-pre-heartbeat-ack")?;
+    daemon_proc.await_event("paused-at shell-to-client-pre-heartbeat-ack")?;
+    std::thread::sleep(Duration::from_millis(600));
+    daemon_proc.send_event_command("release shell-to-client-pre-heartbeat-ack")?;
+
+    // let any (buggy) teardown finish
+    std::thread::sleep(Duration::from_millis(500));
+
+    // The client must still be attached; a spurious teardown sends it an
+    // exit-status chunk that makes it exit.
+    assert!(
+        attach_proc.proc.try_wait()?.is_none(),
+        "the attach client was detached by a slow heartbeat ack"
+    );
+    attach_proc.run_cmd("echo alive")?;
+    lm.scan_until_re("alive$")?;
+
+    Ok(())
+}
+
 /// Regression test for an EOF spin loop in the `client_to_shell` thread.
 /// If the client abruptly disconnects, the daemon should quickly detect EOF and
 /// exit the thread, rather than looping forever and starving other threads

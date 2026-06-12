@@ -406,6 +406,7 @@ impl SessionInner {
                             false
                         };
 
+                        test_hooks::emit("shell-to-client-pre-heartbeat-ack");
                         args.heartbeat_ack.send(client_present)
                             .context("sending heartbeat ack")?;
                     }
@@ -1033,7 +1034,13 @@ impl SessionInner {
                             // the shell->client process exited cleanly. We should not raise a
                             // ruckus.
                             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return Ok(()),
-                            Err(e) => return Err(e).context("waiting for heartbeat ack"),
+                            // A late ack just means the shell->client thread is
+                            // busy, the same situation as the send timeout
+                            // above; it says nothing about the client being
+                            // gone, so it must not tear the connection down.
+                            // The abandoned ack parks in the buffered ack
+                            // channel and gets drained before the next request.
+                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
                             Ok(client_present) => client_present,
                         };
                         if !client_present {
