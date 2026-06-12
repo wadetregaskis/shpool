@@ -62,6 +62,44 @@ fn start() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Regression test: the daemon must create the socket's parent directory
+// if it does not exist yet (fresh installs have no
+// $XDG_RUNTIME_DIR/shpool dir, and autodaemonize-on-first-attach used
+// to fail outright there).
+#[test]
+#[timeout(30000)]
+fn start_with_missing_socket_dir() -> anyhow::Result<()> {
+    let tmp_dir = tmpdir::Dir::new("/tmp/shpool-test")?;
+    let socket_path = tmp_dir.path().join("missing").join("sub").join("shpool.socket");
+
+    let mut child = Command::new(support::shpool_bin()?)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .arg("--socket")
+        .arg(&socket_path)
+        .arg("daemon")
+        .spawn()
+        .context("spawning daemon process")?;
+
+    // spin until we can dial the socket successfully
+    let mut connected = false;
+    let mut sleep_dur = time::Duration::from_millis(5);
+    for _ in 0..12 {
+        if UnixStream::connect(&socket_path).is_ok() {
+            connected = true;
+            break;
+        }
+        std::thread::sleep(sleep_dur);
+        sleep_dur *= 2;
+    }
+
+    child.kill().context("killing daemon")?;
+    child.wait().context("reaping daemon")?;
+    assert!(connected, "daemon never bound its socket under a missing parent dir");
+
+    Ok(())
+}
+
 #[test]
 #[timeout(30000)]
 #[cfg_attr(target_os = "macos", ignore)] // systemd activation is a linux only feature

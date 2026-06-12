@@ -68,6 +68,14 @@ pub fn run(
 
     info!("\n\n======================== STARTING DAEMON ============================\n\n");
 
+    // The socket may live in a directory that does not exist yet (a
+    // fresh install with no $XDG_RUNTIME_DIR/shpool, or a user-provided
+    // --socket path); create it before binding anything. The events
+    // socket lives in the same directory.
+    if let Some(parent) = socket.parent() {
+        std::fs::create_dir_all(parent).context("creating socket parent dir")?;
+    }
+
     let events_socket = events::socket_path(&socket);
     let activation_socket = systemd::activation_socket();
 
