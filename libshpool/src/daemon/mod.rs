@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{env, os::unix::net::UnixListener, path::PathBuf};
+use std::{os::unix::net::UnixListener, path::PathBuf};
 
 use anyhow::Context;
 use tracing::{info, instrument};

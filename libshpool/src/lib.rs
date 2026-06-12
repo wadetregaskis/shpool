@@ -24,7 +24,7 @@ use anyhow::{anyhow, Context};
 use clap::{Parser, Subcommand};
 pub use hooks::Hooks;
 use parking_lot::{Mutex, MutexGuard};
-use tracing::error;
+use tracing::{error, info};
 use tracing_subscriber::{fmt::format::FmtSpan, prelude::*};
 
 mod attach;
@@ -368,7 +368,7 @@ impl<'writer> tracing_subscriber::fmt::MakeWriter<'writer> for LogWriterBuilder 
 /// consts::AUTODAEMONIZE_VAR is set to true in the environment, but
 /// we still need to mark this entrypoint unsafe to be sound.
 pub unsafe fn run(
-    args: Args,
+    mut args: Args,
     hooks: Option<Box<dyn hooks::Hooks + Send + Sync>>,
 ) -> anyhow::Result<()> {
     match (&args.command, env::var(consts::SENTINEL_FLAG_VAR).as_deref()) {
@@ -438,6 +438,33 @@ pub unsafe fn run(
         }
         None => runtime_dir.join("shpool.socket"),
     };
+
+    // If we have been re-exec'd in order to autodaemonize, fork into the
+    // background now, before anything spawns threads: the config manager
+    // below starts the config-watcher threads and threads do not survive
+    // the daemonize fork (forking later used to silently kill config
+    // hot-reload in autodaemonized daemons).
+    if matches!(args.command, Commands::Daemon)
+        && env::var(consts::AUTODAEMONIZE_VAR).map(|v| v == "true").unwrap_or(false)
+    {
+        // Safety: no threads have been spawned yet, so it is safe to
+        // mutate the global env.
+        unsafe {
+            env::remove_var(consts::AUTODAEMONIZE_VAR); // avoid looping
+        }
+
+        // Daemonizing chdirs to /, so pin down a relative config path
+        // before forking.
+        if let Some(config_file) = &args.config_file {
+            if let Ok(abs) = fs::canonicalize(config_file) {
+                args.config_file = Some(abs.to_string_lossy().into_owned());
+            }
+        }
+
+        let pid_file = socket.with_file_name("daemonized-shpool.pid");
+        info!("daemonizing with pid_file={:?}", pid_file);
+        ::daemonize::Daemonize::new().pid_file(pid_file).start().context("daemonizing")?;
+    }
 
     let config_manager = config::Manager::new(args.config_file.as_deref())?;
 

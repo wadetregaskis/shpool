@@ -222,6 +222,62 @@ fn config() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Regression test: an autodaemonized daemon must still hot-reload its
+// config. The daemonizing fork used to happen after the config manager
+// had already spawned its watcher threads, and threads do not survive
+// fork, so config edits were silently ignored until a daemon restart.
+#[test]
+#[timeout(30000)]
+fn autodaemonized_daemon_reloads_config() -> anyhow::Result<()> {
+    let tmp_dir = tmpdir::Dir::new("/tmp/shpool-test")?;
+    let socket_path = tmp_dir.path().join("shpool.socket");
+    let config_path = tmp_dir.path().join("config.toml");
+    std::fs::copy(support::testdata_file("norc.toml"), &config_path)?;
+
+    // autodaemonize by running an attach
+    let out = Command::new(support::shpool_bin()?)
+        .arg("--daemonize")
+        .arg("--socket")
+        .arg(&socket_path)
+        .arg("--config-file")
+        .arg(&config_path)
+        .arg("attach")
+        .arg("-c")
+        .arg("true")
+        .arg("boot")
+        .output()
+        .context("autodaemonizing")?;
+    assert!(
+        out.status.success(),
+        "bootstrap attach failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // edit the config; the daemonized daemon should pick the change up
+    // and log the reloaded value
+    let config = std::fs::read_to_string(&config_path)?;
+    let config = config.replace("prompt_prefix = \"\"", "prompt_prefix = \"RELOADMARKER\"");
+    assert!(config.contains("RELOADMARKER"), "fixture changed, test needs updating");
+    std::fs::write(&config_path, &config)?;
+
+    let log_path = socket_path.with_file_name("daemonized-shpool.log");
+    let reloaded = support::wait_until(|| {
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        Ok(log.contains("RELOADMARKER"))
+    });
+
+    // clean up the background daemon before asserting
+    let pid_file = socket_path.with_file_name("daemonized-shpool.pid");
+    if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
+        if let Ok(pid) = pid_str.trim().parse::<i32>() {
+            let _ = signal::kill(Pid::from_raw(pid), Signal::SIGKILL);
+        }
+    }
+
+    reloaded.context("the autodaemonized daemon never reloaded its config")?;
+    Ok(())
+}
+
 #[test]
 #[timeout(30000)]
 fn hooks() -> anyhow::Result<()> {
