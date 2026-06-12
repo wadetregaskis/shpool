@@ -351,7 +351,11 @@ impl<Handler> ConfigWatcherInner<Handler> {
                 self.paths.drain().map(|(path, (watched_path, _))| (path, watched_path)).collect()
             }
         };
-        rewatch_paths.into_iter().any(|(path, watched_path)| {
+        // N.B. every path must be processed; `any` would short circuit
+        // on the first path needing a reload and silently leave the
+        // rest unwatched.
+        let mut reload = false;
+        for (path, watched_path) in rewatch_paths.into_iter() {
             if let Err(err) = self.watcher.unwatch(&watched_path) {
                 // error sometimes is expected if the watched_path was simply removed, in that
                 // case notify will automatically remove the watch.
@@ -359,10 +363,11 @@ impl<Handler> ConfigWatcherInner<Handler> {
             } else {
                 debug!("unwatched {}", watched_path.display());
             }
-            watch_and_add(&mut self.watcher, self.paths.entry(path))
+            reload |= watch_and_add(&mut self.watcher, self.paths.entry(path))
                 .map_err(|err| error!("Failed to add watch: {:?}", err))
-                .unwrap_or(true)
-        })
+                .unwrap_or(true);
+        }
+        reload
     }
 }
 
@@ -771,6 +776,53 @@ mod test {
 
         let reloads: Vec<_> = state.rx.into_iter().collect();
         assert_eq!(reloads.len(), 1, "expected 1 reload, got {}", reloads.len());
+    }
+
+    /// Regression test: when one event requires rewatching several paths,
+    /// every path must be rewatched. The rewatch loop used to short
+    /// circuit on the first path that landed a direct file watch, leaving
+    /// the other paths unwatched (their shared watch had already been
+    /// removed), so edits to those config files silently stopped
+    /// triggering reloads.
+    #[test]
+    #[timeout(30000)]
+    fn rewatch_covers_all_paths() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let base = tmpdir.path().join("base");
+        fs::create_dir_all(&base).unwrap();
+
+        let t1 = base.join("sub").join("config.toml");
+        let t2 = base.join("sub").join("another.toml");
+        let (tx, rx) = unbounded();
+        let watcher =
+            ConfigWatcher::with_debounce(move || tx.send(()).unwrap(), DEBOUNCE_TIME).unwrap();
+        watcher.watch(&t1).unwrap();
+        watcher.watch(&t2).unwrap();
+
+        // stage a dir containing both files and move it into place,
+        // triggering a single event that requires rewatching both targets
+        let staged = tmpdir.path().join("staged");
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join("config.toml"), "one").unwrap();
+        fs::write(staged.join("another.toml"), "two").unwrap();
+        watcher.worker_ready();
+        fs::rename(&staged, base.join("sub")).unwrap();
+
+        // let the rename's own reload settle, then drain it
+        thread::sleep(DEBOUNCE_TIME * 4);
+        watcher.worker_ready();
+        while rx.try_recv().is_ok() {}
+
+        // a modification to each target must still trigger a reload
+        fs::write(&t1, "one changed").unwrap();
+        thread::sleep(DEBOUNCE_TIME * 2);
+        watcher.worker_ready();
+        fs::write(&t2, "two changed").unwrap();
+
+        drop_watcher(watcher);
+
+        let reloads: Vec<_> = rx.into_iter().collect();
+        assert_eq!(reloads.len(), 2, "a target silently stopped being watched");
     }
 
     /// Regression test: ConfigWatcher should resolve symlinks in watched paths.
