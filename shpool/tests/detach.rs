@@ -242,6 +242,38 @@ fn multiple_mixed() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Regression test: when one session is unknown and another is merely
+// not attached, the reply must report both failure classes, not just
+// the first one.
+#[test]
+fn multiple_mixed_reports_all_failures() -> anyhow::Result<()> {
+    let mut daemon_proc = support::daemon::Proc::new("norc.toml", DaemonArgs::default())
+        .context("starting daemon proc")?;
+
+    let mut waiter = daemon_proc
+        .events
+        .take()
+        .unwrap()
+        .waiter(["daemon-bidi-stream-enter", "daemon-bidi-stream-done"]);
+    let _attach_proc =
+        daemon_proc.attach("sh1", Default::default()).context("starting attach proc")?;
+    waiter.wait_event("daemon-bidi-stream-enter")?;
+
+    // detach sh1 so it exists but has no attached client
+    let out1 = daemon_proc.detach(vec![String::from("sh1")])?;
+    assert!(out1.status.success(), "first detach failed");
+    daemon_proc.events = Some(waiter.wait_final_event("daemon-bidi-stream-done")?);
+
+    let out2 = daemon_proc.detach(vec![String::from("sh1"), String::from("sh2")])?;
+    assert!(!out2.status.success(), "unexpectedly successful");
+
+    let stderr = String::from_utf8_lossy(&out2.stderr[..]);
+    assert!(stderr.contains("not found: sh2"), "expected not found, got: {stderr}");
+    assert!(stderr.contains("not attached: sh1"), "expected not attached, got: {stderr}");
+
+    Ok(())
+}
+
 #[test]
 fn double_tap() -> anyhow::Result<()> {
     let mut daemon_proc = support::daemon::Proc::new("norc.toml", DaemonArgs::default())
