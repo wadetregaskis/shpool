@@ -769,6 +769,37 @@ fn force_attach() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Regression test: when session setup fails inside the daemon (e.g. an
+// unparsable -c command), the daemon must still send the client an
+// error reply; the client used to just see its connection drop and
+// report a generic protocol parse error.
+#[test]
+#[timeout(30000)]
+fn attach_daemon_side_error_reported() -> anyhow::Result<()> {
+    let daemon_proc = support::daemon::Proc::new("norc.toml", DaemonArgs::default())
+        .context("starting daemon proc")?;
+
+    let out = Command::new(support::shpool_bin()?)
+        .arg("--socket")
+        .arg(&daemon_proc.socket_path)
+        .arg("--no-daemonize")
+        .arg("attach")
+        .arg("-c")
+        .arg("bad 'quote")
+        .arg("sh1")
+        .output()
+        .context("running attach with a bad -c command")?;
+
+    assert!(!out.status.success(), "attach unexpectedly succeeded");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("parsing cmd"),
+        "expected the daemon-side error to be reported, got: {stderr:?}"
+    );
+
+    Ok(())
+}
+
 #[test]
 #[timeout(30000)]
 fn busy() -> anyhow::Result<()> {

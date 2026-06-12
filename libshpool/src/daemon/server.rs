@@ -262,6 +262,19 @@ impl Server {
         let user_info = user::info().context("resolving user info")?;
         let shell_env = self.build_shell_env(&user_info, &header).context("building shell env")?;
 
+        // Keep a handle on the stream so that setup errors can be
+        // reported to the client; without a reply the client just sees
+        // its connection drop and reports a useless protocol error.
+        let mut err_stream = stream.try_clone().context("cloning stream for error reporting")?;
+        let reply_unexpected_error = |stream: &mut UnixStream, err: &anyhow::Error| {
+            if let Err(reply_err) = write_reply(
+                stream,
+                AttachReplyHeader { status: AttachStatus::UnexpectedError(format!("{err:#}")) },
+            ) {
+                warn!("could not report setup error to client: {:?}", reply_err);
+            }
+        };
+
         test_hooks::emit("handle-attach-before-select-shell");
         let (shell_results, status) =
             match self.select_shell_desc(stream, conn_id, &header, &user_info, &shell_env) {
@@ -274,11 +287,20 @@ impl Server {
                 {
                     return Ok(());
                 }
-                Err(err) => return Err(err)?,
+                Err(err) => {
+                    reply_unexpected_error(&mut err_stream, &err);
+                    return Err(err);
+                }
             };
 
-        self.link_ssh_auth_sock(&header).context("linking SSH_AUTH_SOCK")?;
-        self.populate_session_env_file(&header).context("populating session env file")?;
+        let setup_res =
+            self.link_ssh_auth_sock(&header).context("linking SSH_AUTH_SOCK").and_then(|_| {
+                self.populate_session_env_file(&header).context("populating session env file")
+            });
+        if let Err(err) = setup_res {
+            reply_unexpected_error(&mut err_stream, &err);
+            return Err(err);
+        }
 
         test_hooks::emit("handle-attach-before-inner-session-lock");
 
