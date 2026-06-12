@@ -69,7 +69,7 @@ pub fn maybe_setup(
     debug!("sniffed shell type: {:?}", shell_type);
 
     // now actually inject the prompt
-    let prompt_prefix = prompt_prefix.replace("$SHPOOL_SESSION_NAME", session_name);
+    let prompt_prefix = resolve_prompt_prefix(prompt_prefix, session_name);
 
     let mut script = match (prompt_prefix.as_str(), shell_type) {
         (_, Ok(KnownShell::Bash)) => format!(
@@ -132,13 +132,42 @@ pub fn maybe_setup(
     // hard to make the scanner work right.
     let exe_path =
         exe::current().context("getting current exe path")?.to_string_lossy().into_owned();
-    let sentinel_cmd = format!("\n {}=prompt {} daemon\n", SENTINEL_FLAG_VAR, exe_path);
-    script.push_str(sentinel_cmd.as_str());
+    script.push_str(sentinel_cmd("prompt", &exe_path).as_str());
 
     debug!("injecting shell startup script '{}'", script);
     pty_master.write_all(script.as_bytes()).context("running prefix script")?;
 
     Ok(())
+}
+
+/// Substitute the session name into the prompt prefix. The name gets
+/// embedded in a double-quoted shell string, so shell-active characters
+/// in it must be escaped; otherwise a name like 'x$(cmd)' would run
+/// commands on every prompt render (the prefix itself is the user's own
+/// config and is deliberately left as is).
+fn resolve_prompt_prefix(prompt_prefix: &str, session_name: &str) -> String {
+    let mut escaped_name = String::with_capacity(session_name.len());
+    for c in session_name.chars() {
+        if matches!(c, '\\' | '"' | '$' | '`') {
+            escaped_name.push('\\');
+        }
+        escaped_name.push(c);
+    }
+    prompt_prefix.replace("$SHPOOL_SESSION_NAME", &escaped_name)
+}
+
+/// Build the command injected into the shell to print a sentinel. The
+/// exe path is quoted since it can contain spaces or other shell-active
+/// characters.
+fn sentinel_cmd(kind: &str, exe_path: &str) -> String {
+    let mut escaped_exe = String::with_capacity(exe_path.len());
+    for c in exe_path.chars() {
+        if matches!(c, '\\' | '"' | '$' | '`') {
+            escaped_exe.push('\\');
+        }
+        escaped_exe.push(c);
+    }
+    format!("\n {SENTINEL_FLAG_VAR}={kind} \"{escaped_exe}\" daemon\n")
 }
 
 #[instrument(skip_all)]
@@ -148,10 +177,9 @@ fn wait_for_startup(pty_master: &mut shpool_pty::fork::Master) -> anyhow::Result
     let mut query_answerer = TerminalQueryAnswerer::new();
     let exe_path =
         exe::current().context("getting current exe path")?.to_string_lossy().into_owned();
-    let startup_sentinel_cmd = format!("\n {}=startup {} daemon\n", SENTINEL_FLAG_VAR, exe_path);
 
     pty_master
-        .write_all(startup_sentinel_cmd.as_bytes())
+        .write_all(sentinel_cmd("startup", &exe_path).as_bytes())
         .context("running startup sentinel script")?;
 
     let watchable_master = pty_master.clone();
@@ -367,6 +395,32 @@ mod test {
 
     fn replies_for(answerer: &mut TerminalQueryAnswerer, bytes: &[u8]) -> Vec<&'static [u8]> {
         bytes.iter().filter_map(|b| answerer.transition(*b)).collect()
+    }
+
+    #[test]
+    fn test_prompt_prefix_escaping() {
+        // shell-active characters in the session name must not escape the
+        // double-quoted string they get embedded in
+        assert_eq!(
+            resolve_prompt_prefix("$SHPOOL_SESSION_NAME> ", r#"x$(date)"#),
+            r#"x\$(date)> "#
+        );
+        assert_eq!(resolve_prompt_prefix("$SHPOOL_SESSION_NAME> ", r#"a"b"#), r#"a\"b> "#);
+        assert_eq!(resolve_prompt_prefix("$SHPOOL_SESSION_NAME> ", "a`b"), "a\\`b> ");
+        assert_eq!(resolve_prompt_prefix("$SHPOOL_SESSION_NAME> ", r"a\b"), r"a\\b> ");
+        // plain names pass through untouched
+        assert_eq!(resolve_prompt_prefix("$SHPOOL_SESSION_NAME> ", "work"), "work> ");
+        // the user's own prefix is deliberately not escaped
+        assert_eq!(resolve_prompt_prefix("$(tput bold)pre ", "work"), "$(tput bold)pre ");
+    }
+
+    #[test]
+    fn test_sentinel_cmd_quotes_exe_path() {
+        let cmd = sentinel_cmd("startup", "/path with space/shpool");
+        assert!(cmd.contains("\"/path with space/shpool\" daemon"), "exe path not quoted: {cmd:?}");
+
+        let cmd = sentinel_cmd("prompt", r#"/funky"path/shpool"#);
+        assert!(cmd.contains(r#""/funky\"path/shpool" daemon"#), "quote not escaped: {cmd:?}");
     }
 
     #[test]
