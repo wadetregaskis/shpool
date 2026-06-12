@@ -65,6 +65,11 @@ impl Manager {
             }
             Some(config_file) => {
                 info!("parsing explicitly passed in config ({})", config_file);
+                // The default paths may legitimately not exist, but a config
+                // file the user explicitly asked for must be readable;
+                // silently running with defaults would be far more confusing.
+                fs::metadata(config_file)
+                    .with_context(|| format!("reading config file '{config_file}'"))?;
                 vec![Cow::from(Path::new(config_file))]
             }
         };

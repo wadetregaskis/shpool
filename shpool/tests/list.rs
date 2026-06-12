@@ -8,6 +8,31 @@ mod support;
 
 use crate::support::daemon::DaemonArgs;
 
+// Regression test: an explicitly passed --config-file that cannot be
+// read must be a loud error, not a silent fallback to defaults.
+#[test]
+#[timeout(30000)]
+fn missing_explicit_config_file_errors() -> anyhow::Result<()> {
+    let out = Command::new(support::shpool_bin()?)
+        .arg("--socket")
+        .arg("/fake/does/not/exist/shpool.socket")
+        .arg("--config-file")
+        .arg("/fake/does/not/exist/config.toml")
+        .arg("--no-daemonize")
+        .arg("list")
+        .output()
+        .context("spawning list proc")?;
+
+    assert!(!out.status.success(), "list proc unexpectedly succeeded");
+    let stderr = String::from_utf8_lossy(&out.stderr[..]);
+    assert!(
+        stderr.contains("config"),
+        "expected an error about the missing config file, got: {stderr:?}"
+    );
+
+    Ok(())
+}
+
 #[test]
 #[timeout(30000)]
 fn empty() -> anyhow::Result<()> {
