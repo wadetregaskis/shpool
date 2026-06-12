@@ -257,7 +257,7 @@ impl Client {
         let tty_guard = tty::set_attach_flags()?;
 
         let mut read_client_stream = self.stream.try_clone().context("cloning read stream")?;
-        let mut write_client_stream = self.stream.try_clone().context("cloning read stream")?;
+        let mut write_client_stream = self.stream.try_clone().context("cloning write stream")?;
 
         let result_slot = Mutex::new(None);
         thread::scope(|s| {
@@ -321,7 +321,7 @@ impl Client {
                             poll::PollFlags::POLLIN,
                         )];
                         let nready = poll::poll(&mut poll_fds, STDIN_READ_POLL_MS)
-                            .context("polling stdin")?;
+                            .context("polling client socket")?;
                         if nready == 0 {
                             // timeout
                             continue;

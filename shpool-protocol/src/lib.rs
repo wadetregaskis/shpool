@@ -36,8 +36,9 @@ pub struct VersionHeader {
 /// first connects.
 ///
 /// It uses an enum to allow different connection types
-/// to be initiated on the same socket. The ConnectHeader is always prefixed
-/// with a 4 byte little endian unsigned word to indicate length.
+/// to be initiated on the same socket. The ConnectHeader is written
+/// directly to the socket as a bare msgpack value with no framing or
+/// length prefix; the msgpack format itself delimits the value.
 #[derive(Serialize, Deserialize, Debug)]
 pub enum ConnectHeader {
     /// Attach to the named session indicated by the given header.
@@ -398,6 +399,10 @@ impl TryFrom<u8> for ChunkKind {
 /// little endian 4 byte word: length prefix
 /// N bytes: data
 /// ```
+///
+/// N.B. ExitStatus chunks are the exception: they carry no length
+/// prefix, just exactly 4 bytes of data after the kind tag (see the
+/// ChunkKind docs).
 #[derive(Debug, PartialEq)]
 pub struct Chunk<'data> {
     pub kind: ChunkKind,

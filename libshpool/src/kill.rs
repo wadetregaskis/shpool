@@ -42,7 +42,7 @@ where
 
     client
         .write_connect_header(ConnectHeader::Kill(KillRequest { sessions }))
-        .context("writing detach request header")?;
+        .context("writing kill request header")?;
 
     let reply: KillReply = client.read_reply().context("reading reply")?;
 
