@@ -649,6 +649,7 @@ impl Server {
         for (session, ctl) in ctls.into_iter() {
             let _s = span!(Level::INFO, "lock(shell_to_client_ctl)", s = session).entered();
             let shell_to_client_ctl = ctl.lock();
+            shell_to_client_ctl.drain_stale_acks();
             let send_res = shell_to_client_ctl
                 .client_connection
                 .send_timeout(shell::ClientConnectionMsg::Disconnect, SESSION_MSG_TIMEOUT);
@@ -898,6 +899,7 @@ impl Server {
                     };
                     let _s = span!(Level::INFO, "lock(shell_to_client_ctl)").entered();
                     let shell_to_client_ctl = shell_to_client_ctl.lock();
+                    shell_to_client_ctl.drain_stale_acks();
 
                     shell_to_client_ctl
                         .tty_size_change
@@ -923,6 +925,7 @@ impl Server {
                 };
                 let _s = span!(Level::INFO, "lock(shell_to_client_ctl)").entered();
                 let shell_to_client_ctl = shell_to_client_ctl.lock();
+                shell_to_client_ctl.drain_stale_acks();
 
                 shell_to_client_ctl
                     .client_connection
@@ -1150,13 +1153,19 @@ impl Server {
             }
         }
 
+        // Requests rendezvous (bounded(0)) so a send only succeeds once the
+        // shell->client thread has actually picked the request up. Acks are
+        // bounded(1) so the thread can never block sending one: requesters
+        // wait for acks with a timeout, and an ack whose requester already
+        // gave up parks in the buffer (drained by the next requester)
+        // instead of wedging the thread forever.
         let (client_connection_tx, client_connection_rx) = crossbeam_channel::bounded(0);
-        let (client_connection_ack_tx, client_connection_ack_rx) = crossbeam_channel::bounded(0);
+        let (client_connection_ack_tx, client_connection_ack_rx) = crossbeam_channel::bounded(1);
         let (tty_size_change_tx, tty_size_change_rx) = crossbeam_channel::bounded(0);
-        let (tty_size_change_ack_tx, tty_size_change_ack_rx) = crossbeam_channel::bounded(0);
+        let (tty_size_change_ack_tx, tty_size_change_ack_rx) = crossbeam_channel::bounded(1);
 
         let (heartbeat_tx, heartbeat_rx) = crossbeam_channel::bounded(0);
-        let (heartbeat_ack_tx, heartbeat_ack_rx) = crossbeam_channel::bounded(0);
+        let (heartbeat_ack_tx, heartbeat_ack_rx) = crossbeam_channel::bounded(1);
 
         // We make this buffered to avoid blocking during a broadcast. There is
         // no ack chan so we can afford to buffer a bit.

@@ -315,6 +315,52 @@ fn replaced_binary_can_still_spawn_shells() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Regression test for an orphaned-ack wedge in the shell->client thread.
+///
+/// Every ack the shell->client thread sends went over a rendezvous
+/// (bounded(0)) channel with an untimed send, while every requester
+/// waits with recv_timeout. If a requester ever gave up waiting (e.g.
+/// the thread took too long shutting down a slow client during a
+/// detach), the thread blocked forever in the abandoned ack send.
+/// From then on the session's output was frozen and every reattach
+/// failed until the session was killed — matching the long-standing
+/// "attach returns immediately with status 1" reports.
+#[test]
+#[timeout(30000)]
+fn orphaned_detach_ack_does_not_wedge_session() -> anyhow::Result<()> {
+    let mut daemon_proc = support::daemon::Proc::new("norc.toml", DaemonArgs::default())
+        .context("starting daemon proc")?;
+
+    let mut attach_proc =
+        daemon_proc.attach("sess", Default::default()).context("starting attach proc")?;
+    daemon_proc.await_event("daemon-bidi-stream-enter")?;
+    let mut lm = attach_proc.line_matcher()?;
+    attach_proc.run_cmd("echo ready")?;
+    lm.scan_until_re("ready$")?;
+
+    // Pause the shell->client thread right before it acks the detach so
+    // the detach requester times out and abandons the ack.
+    daemon_proc.send_event_command("pause-at shell-to-client-pre-disconnect-ack")?;
+    let detach_out = daemon_proc.detach(vec![String::from("sess")])?;
+    assert!(detach_out.status.success(), "detach failed");
+    daemon_proc.await_event("paused-at shell-to-client-pre-disconnect-ack")?;
+    daemon_proc.send_event_command("release shell-to-client-pre-disconnect-ack")?;
+
+    // wait for the first attach handler to finish unwinding so the
+    // reattach below cannot simply hit a transient Busy
+    daemon_proc.await_event("daemon-bidi-stream-done")?;
+    std::thread::sleep(Duration::from_millis(100));
+
+    // The session must still accept a fresh client.
+    let mut attach_proc2 =
+        daemon_proc.attach("sess", Default::default()).context("starting second attach proc")?;
+    let mut lm2 = attach_proc2.line_matcher()?;
+    attach_proc2.run_cmd("echo alive")?;
+    lm2.scan_until_re("alive$")?;
+
+    Ok(())
+}
+
 /// Regression test for an EOF spin loop in the `client_to_shell` thread.
 /// If the client abruptly disconnects, the daemon should quickly detect EOF and
 /// exit the thread, rather than looping forever and starving other threads

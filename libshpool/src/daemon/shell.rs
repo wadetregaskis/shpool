@@ -331,6 +331,7 @@ impl SessionInner {
                                 };
                                 client_conn = ClientConnectionMsg::Disconnect;
 
+                                test_hooks::emit("shell-to-client-pre-disconnect-ack");
                                 args.client_connection_ack.send(ack)
                                     .context("sending client disconnect ack")?;
                             }
@@ -645,6 +646,7 @@ impl SessionInner {
         {
             let _s = span!(Level::INFO, "initial_attach_lock(shell_to_client_ctl)").entered();
             let shell_to_client_ctl = self.shell_to_client_ctl.lock();
+            shell_to_client_ctl.drain_stale_acks();
             shell_to_client_ctl
                 .client_connection
                 .send_timeout(
@@ -711,6 +713,7 @@ impl SessionInner {
             {
                 let _s = span!(Level::INFO, "disconnect_lock(shell_to_client_ctl)").entered();
                 let shell_to_client_ctl = self.shell_to_client_ctl.lock();
+                shell_to_client_ctl.drain_stale_acks();
                 let send_res = shell_to_client_ctl.client_connection.send_timeout(if c_done {
                     let exit_status = child_exit_notifier
                         .wait(Some(Duration::from_secs(0)))
@@ -1001,6 +1004,7 @@ impl SessionInner {
                     }
                     {
                         let shell_to_client_ctl = self.shell_to_client_ctl.lock();
+                        shell_to_client_ctl.drain_stale_acks();
                         match shell_to_client_ctl
                             .heartbeat
                             .send_timeout((), SHELL_TO_CLIENT_CTL_TIMEOUT)
@@ -1094,6 +1098,7 @@ impl SessionInner {
     #[instrument(skip_all)]
     fn action_detach(&self) -> anyhow::Result<()> {
         let shell_to_client_ctl = self.shell_to_client_ctl.lock();
+        shell_to_client_ctl.drain_stale_acks();
         shell_to_client_ctl
             .client_connection
             .send_timeout(ClientConnectionMsg::Disconnect, SHELL_TO_CLIENT_CTL_TIMEOUT)
@@ -1143,6 +1148,17 @@ pub struct ShellToClientCtl {
     /// because we just blast this out and the caller doesn't need
     /// to know about completion.
     pub maybe_switch: crossbeam_channel::Sender<MaybeSwitch>,
+}
+
+impl ShellToClientCtl {
+    /// Drop any ack that a previous requester timed out waiting for, so
+    /// the ack buffers are empty before a fresh request is issued. Must
+    /// be called with the lock on the ctl held, before sending a request.
+    pub fn drain_stale_acks(&self) {
+        while self.client_connection_ack.try_recv().is_ok() {}
+        while self.tty_size_change_ack.try_recv().is_ok() {}
+        while self.heartbeat_ack.try_recv().is_ok() {}
+    }
 }
 
 /// Given a buffer, a length after which the data is not valid, a list of
