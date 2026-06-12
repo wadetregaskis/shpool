@@ -857,7 +857,11 @@ impl SessionInner {
                             Match(action) => {
                                 info!("{:?} keybinding action fired", action);
                                 let keybinding_len = partial_keybinding.len() + 1;
-                                if keybinding_len < i {
+                                // A keybinding ending at offset i is wholly
+                                // contained in buf iff it starts at or after
+                                // offset 0, i.e. iff it is no longer than
+                                // i + 1 bytes.
+                                if keybinding_len <= i + 1 {
                                     // this keybinding is wholly contained in buf
                                     debug!("snipping keybinding_len={} i={}", keybinding_len, i);
                                     snip_sections.push((keybinding_len, i));

@@ -220,6 +220,33 @@ fn background_custom_cmd() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Regression test: a keybinding that starts at the second byte of an
+// input chunk must not swallow the chunk's first byte.
+#[test]
+#[timeout(30000)]
+fn keybinding_strip_keys_offset_one() -> anyhow::Result<()> {
+    let mut daemon_proc = support::daemon::Proc::new(
+        "long_noop_keybinding.toml",
+        DaemonArgs { listen_events: false, ..DaemonArgs::default() },
+    )
+    .context("starting daemon proc")?;
+    let mut a1 = daemon_proc.attach("sess", Default::default()).context("starting attach proc")?;
+    let mut lm1 = a1.line_matcher()?;
+
+    // make sure the shell is up before doing precise chunk writes
+    a1.run_cmd("echo ready")?;
+    lm1.scan_until_re("ready$")?;
+
+    a1.run_raw("echo ".bytes().collect())?;
+    thread::sleep(time::Duration::from_millis(50));
+    // the keybinding (5 'a's) starts at offset 1 of this chunk; the 'x'
+    // ahead of it must survive the keybinding strip
+    a1.run_raw("xaaaaay_marker\n".bytes().collect())?;
+    lm1.scan_until_re("xy_marker$")?;
+
+    Ok(())
+}
+
 #[test]
 #[timeout(30000)]
 fn forward_env() -> anyhow::Result<()> {
