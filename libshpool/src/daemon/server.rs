@@ -1148,7 +1148,7 @@ impl Server {
 
         let prompt_prefix_is_blank =
             self.config.get().prompt_prefix.as_ref().map(|p| p.is_empty()).unwrap_or(false);
-        let supports_sentinels = header.cmd.is_none()
+        let mut supports_sentinels = header.cmd.is_none()
             && (header.start_cmd.as_ref().map(|c| !c.is_empty()).unwrap_or(false)
                 || !prompt_prefix_is_blank)
             && !does_not_support_sentinels(&shell);
@@ -1172,6 +1172,10 @@ impl Server {
                 &header.name,
             ) {
                 warn!("issue injecting prefix: {:?}", err);
+                // The prompt sentinel is never going to arrive, so the
+                // session must not gate its output on seeing it; leaving
+                // the gate up would mute the session's output forever.
+                supports_sentinels = false;
             }
         }
 

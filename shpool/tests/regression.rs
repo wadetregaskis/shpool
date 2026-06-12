@@ -473,6 +473,49 @@ fn pager_eof_does_not_spin() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Regression test: when prompt injection fails (e.g. the shell never
+/// prints the startup sentinel before the timeout), the session must
+/// not keep gating its output on a prompt sentinel that will never
+/// arrive — that used to mute the session's output forever even though
+/// the attach "succeeded".
+#[test]
+#[timeout(30000)]
+fn failed_prompt_injection_does_not_mute_session() -> anyhow::Result<()> {
+    let tmp_dir = tmpdir::Dir::new("/tmp/shpool-test")?;
+
+    // /bin/cat never prints the startup sentinel, but stays alive and
+    // echoes input, standing in for a shell whose startup goes sideways.
+    let config_tmpl = fs::read_to_string(support::testdata_file("custom_shell.toml.tmpl"))?;
+    let config_contents = config_tmpl.replace("SHELL", "/bin/cat");
+    let config_file = tmp_dir.path().join("cat_shell.toml");
+    fs::write(&config_file, config_contents)?;
+
+    let mut daemon_proc = support::daemon::Proc::new(
+        &config_file,
+        DaemonArgs {
+            extra_env: vec![(
+                String::from("SHPOOL_TEST__STARTUP_SENTINEL_TIMEOUT_MS"),
+                String::from("1000"),
+            )],
+            ..DaemonArgs::default()
+        },
+    )
+    .context("starting daemon proc")?;
+
+    let mut attach_proc =
+        daemon_proc.attach("sh1", Default::default()).context("starting attach proc")?;
+    let mut lm = attach_proc.line_matcher()?;
+
+    // wait out the (shortened) startup sentinel timeout
+    std::thread::sleep(Duration::from_millis(1500));
+
+    // cat echoes our input; the output must reach us
+    attach_proc.run_raw("marker123\n".bytes().collect())?;
+    lm.scan_until_re("marker123")?;
+
+    Ok(())
+}
+
 /// Regression test for a race condition where concurrent attach attempts to
 /// a disconnected session can clobber each other's stream, leading to
 /// "no client stream" error in the daemon.

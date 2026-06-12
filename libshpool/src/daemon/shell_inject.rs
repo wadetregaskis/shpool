@@ -160,7 +160,14 @@ fn wait_for_startup(pty_master: &mut shpool_pty::fork::Master) -> anyhow::Result
         PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR,
     )];
 
-    let deadline = time::Instant::now() + SENTINEL_POLL_TIMEOUT;
+    // Allow tests to shrink the startup timeout so timeout-path behavior
+    // can be exercised without waiting out the full real-world budget.
+    let timeout = std::env::var("SHPOOL_TEST__STARTUP_SENTINEL_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(time::Duration::from_millis)
+        .unwrap_or(SENTINEL_POLL_TIMEOUT);
+    let deadline = time::Instant::now() + timeout;
     let mut buf: [u8; 2048] = [0; 2048];
     loop {
         if time::Instant::now() > deadline {
