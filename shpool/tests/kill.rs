@@ -207,6 +207,48 @@ fn single_detached() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Regression test: killing a session whose child process already exited
+// (leaving a stale entry in the session table) must still succeed and
+// remove the entry instead of erroring out on the ESRCH from the
+// already-reaped pid.
+#[test]
+#[timeout(30000)]
+fn single_already_exited() -> anyhow::Result<()> {
+    let mut daemon_proc = support::daemon::Proc::new("norc.toml", DaemonArgs::default())
+        .context("starting daemon proc")?;
+
+    let mut waiter = daemon_proc
+        .events
+        .take()
+        .unwrap()
+        .waiter(["daemon-bidi-stream-enter", "daemon-bidi-stream-done"]);
+    {
+        let _attach_proc = daemon_proc
+            .attach(
+                "sh1",
+                support::daemon::AttachArgs {
+                    cmd: Some(String::from("sleep 1")),
+                    ..Default::default()
+                },
+            )
+            .context("starting attach proc")?;
+        waiter.wait_event("daemon-bidi-stream-enter")?;
+    }
+    daemon_proc.events = Some(waiter.wait_final_event("daemon-bidi-stream-done")?);
+
+    // wait for the detached session's child to exit on its own
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+
+    let out = daemon_proc.kill(vec![String::from("sh1")])?;
+    let stderr = String::from_utf8_lossy(&out.stderr[..]);
+    assert!(out.status.success(), "kill failed, stderr: {stderr}");
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+
+    daemon_proc.wait_until_list_matches(|stdout| !stdout.contains("sh1"))?;
+
+    Ok(())
+}
+
 #[test]
 #[timeout(30000)]
 fn multiple_detached() -> anyhow::Result<()> {

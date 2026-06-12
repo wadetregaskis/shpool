@@ -95,13 +95,22 @@ impl Session {
         // from a process. We can't use the normal SIGTERM graceful-shutdown
         // signal since shells just forward those to their child process,
         // but for shells SIGHUP serves as the graceful shutdown signal.
-        signal::kill(Pid::from_raw(self.child_pid), Some(signal::Signal::SIGHUP))
-            .context("sending SIGHUP to child proc")?;
+        match signal::kill(Pid::from_raw(self.child_pid), Some(signal::Signal::SIGHUP)) {
+            Ok(()) => {}
+            // The child already exited and was reaped (its entry can
+            // legitimately linger in the session table); nothing to kill.
+            Err(nix::errno::Errno::ESRCH) => return Ok(()),
+            Err(e) => return Err(e).context("sending SIGHUP to child proc"),
+        }
 
         if self.child_exit_notifier.wait(Some(SHELL_KILL_TIMEOUT)).is_none() {
             info!("child failed to exit within kill timeout, no longer being polite");
-            signal::kill(Pid::from_raw(self.child_pid), Some(signal::Signal::SIGKILL))
-                .context("sending SIGKILL to child proc")?;
+            match signal::kill(Pid::from_raw(self.child_pid), Some(signal::Signal::SIGKILL)) {
+                // The child can also win the race against the kill
+                // timeout and exit just before the SIGKILL.
+                Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
+                Err(e) => return Err(e).context("sending SIGKILL to child proc"),
+            }
         }
 
         Ok(())
