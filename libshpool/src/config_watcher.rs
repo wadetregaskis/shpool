@@ -330,7 +330,12 @@ impl<Handler> ConfigWatcherInner<Handler> {
     fn add_watch_by_command(&mut self, path: PathBuf) -> Result<()> {
         let canonical_path = canonicalize_path(&path);
         match self.paths.entry(canonical_path) {
-            Entry::Occupied(e) => Err(anyhow!("{} is already being watched", e.key().display())),
+            // Already watched (e.g. the system and user config paths
+            // resolve to the same file via a symlink); nothing to do.
+            Entry::Occupied(e) => {
+                debug!("{} is already being watched", e.key().display());
+                Ok(())
+            }
             e @ Entry::Vacant(_) => {
                 let reload = watch_and_add(&mut self.watcher, e)?;
                 if reload {
@@ -736,6 +741,38 @@ mod test {
 
         let reloads: Vec<_> = state.rx.into_iter().collect();
         assert_eq!(reloads.len(), 1);
+    }
+
+    /// Regression test: watching the same target twice must be a no-op,
+    /// not an error. The system and user config paths can resolve to the
+    /// same file (e.g. when one is a symlink to the other), and a watch
+    /// registration error used to abort daemon startup entirely.
+    #[test]
+    #[timeout(30000)]
+    fn duplicate_watch_is_idempotent() {
+        use std::os::unix::fs::symlink;
+
+        let tmpdir = tempfile::tempdir().unwrap();
+        let real = tmpdir.path().join("config.toml");
+        fs::write(&real, "test").unwrap();
+        let link = tmpdir.path().join("link.toml");
+        symlink(&real, &link).unwrap();
+
+        let (tx, rx) = unbounded();
+        let watcher =
+            ConfigWatcher::with_debounce(move || tx.send(()).unwrap(), DEBOUNCE_TIME).unwrap();
+        watcher.watch(&real).unwrap();
+        // watching the same file again (through a symlink, as happens
+        // when the user config links to the system config) must succeed
+        watcher.watch(&link).unwrap();
+
+        // and changes must still trigger a reload
+        watcher.worker_ready();
+        fs::write(&real, "changed").unwrap();
+        drop_watcher(watcher);
+
+        let reloads: Vec<_> = rx.into_iter().collect();
+        assert!(!reloads.is_empty(), "no reload after edit");
     }
 
     #[test]
