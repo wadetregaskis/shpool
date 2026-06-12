@@ -626,25 +626,64 @@ impl Server {
     fn handle_detach(&self, mut stream: UnixStream, request: DetachRequest) -> anyhow::Result<()> {
         let mut not_found_sessions = vec![];
         let mut not_attached_sessions = vec![];
+
+        // Look up the control handles under the global lock, but release
+        // it before talking to the shell->client threads: those channel
+        // ops can block for a while (or never rendezvous at all if the
+        // thread is wedged writing to a stalled client), and blocking
+        // with the global lock held would freeze the whole daemon.
+        let mut ctls = vec![];
         {
             let _s = span!(Level::INFO, "lock(shells)").entered();
             let shells = self.shells.lock();
             for session in request.sessions.into_iter() {
                 if let Some(s) = shells.get(&session) {
-                    let _s = span!(Level::INFO, "lock(shell_to_client_ctl)", s = session).entered();
-                    let shell_to_client_ctl = s.shell_to_client_ctl.lock();
-                    shell_to_client_ctl
-                        .client_connection
-                        .send(shell::ClientConnectionMsg::Disconnect)
-                        .context("sending client detach to shell->client")?;
-                    let status = shell_to_client_ctl
-                        .client_connection_ack
-                        .recv()
-                        .context("getting client conn ack")?;
+                    ctls.push((session, Arc::clone(&s.shell_to_client_ctl)));
+                } else {
+                    not_found_sessions.push(session);
+                }
+            }
+        }
+
+        let mut detached_sessions = vec![];
+        for (session, ctl) in ctls.into_iter() {
+            let _s = span!(Level::INFO, "lock(shell_to_client_ctl)", s = session).entered();
+            let shell_to_client_ctl = ctl.lock();
+            let send_res = shell_to_client_ctl
+                .client_connection
+                .send_timeout(shell::ClientConnectionMsg::Disconnect, SESSION_MSG_TIMEOUT);
+            if let Err(err) = send_res {
+                // The shell->client thread is unresponsive (likely blocked
+                // writing to a client that is not draining its socket).
+                // There is no clean way to detach it right now; leave it to
+                // hangup detection rather than hanging the daemon.
+                warn!("could not deliver detach to session '{}': {:?}", session, err);
+                continue;
+            }
+            match shell_to_client_ctl.client_connection_ack.recv_timeout(SESSION_MSG_TIMEOUT) {
+                Ok(status) => {
                     info!("detached session({}), status = {:?}", session, status);
                     if let shell::ClientConnectionStatus::DetachNone = status {
                         not_attached_sessions.push(session);
                     } else {
+                        drop(shell_to_client_ctl);
+                        detached_sessions.push((session, ctl));
+                    }
+                }
+                Err(err) => {
+                    warn!("no detach ack from session '{}': {:?}", session, err);
+                }
+            }
+        }
+
+        if !detached_sessions.is_empty() {
+            let _s = span!(Level::INFO, "timestamps_lock(shells)").entered();
+            let shells = self.shells.lock();
+            for (session, ctl) in detached_sessions.into_iter() {
+                if let Some(s) = shells.get(&session) {
+                    // Guard against a same-named replacement session
+                    // created since we released the lock.
+                    if Arc::ptr_eq(&s.shell_to_client_ctl, &ctl) {
                         // The bidi-loop unwind in handle_attach owns the
                         // SessionDetached publish; we just update
                         // last_disconnected_at eagerly so a concurrent list()
@@ -652,8 +691,6 @@ impl Server {
                         s.lifecycle_timestamps.lock().last_disconnected_at =
                             Some(time::SystemTime::now());
                     }
-                } else {
-                    not_found_sessions.push(session);
                 }
             }
         }

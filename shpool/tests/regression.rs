@@ -172,6 +172,86 @@ fn no_loop_on_shell_exit_during_startup() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Regression test for a daemon-wide deadlock in handle_detach.
+///
+/// handle_detach used untimed rendezvous channel ops while holding the
+/// global shells lock. If a session's shell->client thread is wedged
+/// (e.g. blocked writing to a client that stopped draining its socket),
+/// `shpool detach` would block forever inside the global lock, hanging
+/// every other daemon operation (list, attach, kill) — including the
+/// `shpool attach -f` a user would reach for to recover.
+#[test]
+#[timeout(30000)]
+fn detach_of_wedged_session_does_not_freeze_daemon() -> anyhow::Result<()> {
+    let mut daemon_proc = support::daemon::Proc::new("norc.toml", DaemonArgs::default())
+        .context("starting daemon proc")?;
+
+    let mut attach_proc =
+        daemon_proc.attach("wedge", Default::default()).context("starting attach proc")?;
+    let mut lm = attach_proc.line_matcher()?;
+    attach_proc.run_cmd("echo ready")?;
+    lm.scan_until_re("ready$")?;
+
+    // Generate a flood of output, and stop the client once the output is
+    // flowing so it stops draining its socket; the daemon's shell->client
+    // thread ends up blocked in a write to the full socket.
+    attach_proc.run_cmd("seq 1 200000")?;
+    lm.scan_until_re("^3$")?;
+    let attach_pid = nix::unistd::Pid::from_raw(attach_proc.proc.id() as i32);
+    nix::sys::signal::kill(attach_pid, nix::sys::signal::Signal::SIGSTOP)
+        .context("stopping attach client")?;
+    std::thread::sleep(Duration::from_millis(1500));
+
+    // Ask the daemon to detach the wedged session; on buggy code this
+    // request blocks forever while holding the global session table lock.
+    let socket_for_detach = daemon_proc.socket_path.clone();
+    let shpool_bin = support::shpool_bin()?;
+    let detach_bin = shpool_bin.clone();
+    std::thread::spawn(move || {
+        let _ = Command::new(&detach_bin)
+            .arg("--socket")
+            .arg(&socket_for_detach)
+            .arg("--no-daemonize")
+            .arg("detach")
+            .arg("wedge")
+            .output();
+    });
+    std::thread::sleep(Duration::from_millis(500));
+
+    // The daemon must still be able to service other requests.
+    let (tx, rx) = mpsc::channel();
+    let socket_for_list = daemon_proc.socket_path.clone();
+    std::thread::spawn(move || {
+        let result = Command::new(&shpool_bin)
+            .arg("--socket")
+            .arg(&socket_for_list)
+            .arg("--no-daemonize")
+            .arg("list")
+            .output();
+        let _ = tx.send(result);
+    });
+    let list_result = rx.recv_timeout(Duration::from_secs(5));
+
+    // resume the stopped client so everything can tear down cleanly
+    let _ = nix::sys::signal::kill(attach_pid, nix::sys::signal::Signal::SIGCONT);
+
+    match list_result {
+        Ok(Ok(output)) => {
+            assert!(
+                output.status.success(),
+                "list failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(())
+        }
+        Ok(Err(e)) => panic!("list command failed to execute: {e:?}"),
+        Err(_) => panic!(
+            "DEADLOCK: `shpool list` hung for 5 seconds; handle_detach is \
+             blocking the daemon while holding the global shells lock"
+        ),
+    }
+}
+
 /// Regression test for a bug where shpool would fail to spawn new shells
 /// if the binary was overwritten (as happens during package updates).
 /// When a binary is overwritten, `std::env::current_exe()` returns a path
