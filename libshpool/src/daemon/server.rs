@@ -1010,14 +1010,20 @@ impl Server {
 
         let noecho = self.config.get().noecho.unwrap_or(false);
         info!("about to fork subshell noecho={}", noecho);
+        // Compute the close bound before forking: the fd-table scan
+        // allocates, which is not safe between fork and exec. Everything
+        // the child inherits sits at or below the parent's highest fd;
+        // the slack covers fds opened in the child before exec (e.g. the
+        // pty slave). Looping all the way to sysconf(OPEN_MAX) instead
+        // is not an option since rlimits can put it in the millions,
+        // which would make shell spawning take whole seconds.
+        let close_fds_bound = highest_open_fd().map(|max_fd| max_fd.saturating_add(8));
         let mut fork = shpool_pty::fork::Fork::from_ptmx().context("forking pty")?;
         if let Ok(slave) = fork.is_child() {
             if noecho {
                 tty::disable_echo(slave.borrow_fd()).context("disabling echo on pty")?;
             }
-            for fd in consts::STDERR_FD + 1..(nix::unistd::SysconfVar::OPEN_MAX as i32) {
-                let _ = nix::unistd::close(fd);
-            }
+            close_stray_fds(close_fds_bound);
             let err = cmd.exec();
             eprintln!("shell exec err: {err:?}");
             std::process::exit(1);
@@ -1311,6 +1317,49 @@ impl Server {
 // user tries to start one.
 fn does_not_support_sentinels(shell: &str) -> bool {
     shell.ends_with("nu")
+}
+
+/// Returns the highest fd currently open in this process, determined by
+/// scanning /dev/fd (which is /proc/self/fd on linux). Must be called
+/// before forking: it allocates, and the fd table it reports on is only
+/// meaningful in the parent.
+fn highest_open_fd() -> Option<i32> {
+    let entries = fs::read_dir("/dev/fd").ok()?;
+    entries.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok()).max()
+}
+
+/// Close every fd above stderr in the forked child before exec so the shell
+/// does not inherit stray daemon fds such as other sessions' pty masters.
+/// Runs between fork and exec in a multithreaded process, so it must only
+/// call async-signal-safe functions.
+fn close_stray_fds(bound: Option<i32>) {
+    #[cfg(target_os = "linux")]
+    {
+        // close_range(2) covers the whole fd table in one syscall. The
+        // libc crate does not expose a wrapper for it on linux, so go
+        // through syscall(2). Fall through to the close loop on old
+        // kernels where it is unavailable.
+        // Safety: basic ffi, no pointers involved.
+        let res = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                (consts::STDERR_FD + 1) as libc::c_uint,
+                libc::c_uint::MAX,
+                0 as libc::c_uint,
+            )
+        };
+        if res == 0 {
+            return;
+        }
+    }
+
+    // The fallback bound keeps us from spinning through millions of
+    // close calls when rlimits are set high; in exchange, fds above it
+    // leak if the /dev/fd scan failed in the parent.
+    let bound = bound.unwrap_or(1024);
+    for fd in consts::STDERR_FD + 1..bound {
+        let _ = nix::unistd::close(fd);
+    }
 }
 
 #[instrument(skip_all)]

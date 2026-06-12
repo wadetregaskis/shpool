@@ -138,6 +138,49 @@ fn custom_cmd() -> anyhow::Result<()> {
 
 #[test]
 #[timeout(30000)]
+fn spawned_shell_does_not_inherit_daemon_fds() -> anyhow::Result<()> {
+    let mut daemon_proc = support::daemon::Proc::new("norc.toml", DaemonArgs::default())
+        .context("starting daemon proc")?;
+
+    // /dev/fd shows the fds of the process reading it (ls): stdio (0, 1, 2)
+    // plus whatever fds ls itself uses to read the directory. Anything the
+    // shell inherited beyond stdio also shows up.
+    let max_fd_probe = r#"echo "maxfd=$(ls /dev/fd | sort -n | tail -1)""#;
+    let max_fd_re = r"maxfd=([0-9]+)\s*$";
+
+    // first session, which stays alive so its pty master is open in the
+    // daemon when the second session is spawned
+    let mut attach_proc1 =
+        daemon_proc.attach("sh1", Default::default()).context("starting first attach proc")?;
+    let mut lm1 = attach_proc1.line_matcher()?;
+    attach_proc1.run_cmd("echo ready1")?;
+    lm1.scan_until_re("ready1$")?;
+    attach_proc1.run_cmd(max_fd_probe)?;
+    let caps1 = lm1.capture_re(max_fd_re)?;
+    let max_fd1: u32 = caps1[1].as_ref().ok_or(anyhow!("no maxfd capture"))?.parse()?;
+
+    // second session; without close-on-exec hygiene in the daemon it
+    // inherits the first session's pty master fd (and any other stray
+    // daemon fds)
+    let mut attach_proc2 =
+        daemon_proc.attach("sh2", Default::default()).context("starting second attach proc")?;
+    let mut lm2 = attach_proc2.line_matcher()?;
+    attach_proc2.run_cmd("echo ready2")?;
+    lm2.scan_until_re("ready2$")?;
+    attach_proc2.run_cmd(max_fd_probe)?;
+    let caps2 = lm2.capture_re(max_fd_re)?;
+    let max_fd2: u32 = caps2[1].as_ref().ok_or(anyhow!("no maxfd capture"))?.parse()?;
+
+    assert_eq!(max_fd2, max_fd1, "the second session's shell inherited stray fds from the daemon");
+    // ls accounts for fds up to 3 on linux and 4 on macos; anything higher
+    // is a leak that both shells happen to share.
+    assert!(max_fd1 <= 4, "shells inherited stray fds from the daemon (max open fd {max_fd1})");
+
+    Ok(())
+}
+
+#[test]
+#[timeout(30000)]
 fn background_custom_cmd() -> anyhow::Result<()> {
     let mut daemon_proc = support::daemon::Proc::new(
         "norc.toml",
